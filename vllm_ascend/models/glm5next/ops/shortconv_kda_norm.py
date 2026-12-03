@@ -16,8 +16,9 @@ logger = init_logger(__name__)
 DIM = 128
 TAPS = 4
 CARRY = TAPS - 1
-STATE_TILE_ROWS = 16
 MAX_COPY_ELEMENTS = (1 << 31) - 1
+MAX_DMA_STRIDE = (1 << 16) - 1
+A3_VERIFY_BLOCKS = 20
 
 
 def _repeat_mul(destination, left, right, offsets, strides, rows=128, *, operation="Mul"):
@@ -37,25 +38,100 @@ def _repeat_mul(destination, left, right, offsets, strides, rows=128, *, operati
     return "\n".join(statements)
 
 
+def _conv_tap(tap):
+    return _repeat_mul(
+        "conv_accum",
+        "window_fp32",
+        "filter_fp32",
+        (0, tap * DIM, tap * DIM),
+        (1, 1, 1, 16, 16, 0),
+        rows="count",
+        operation="Mul" if tap == 0 else "MulAddDst",
+    )
+
+
+def _load_bf16_checkpoint(heads, page_rows):
+    # matrix_work is unused until the first projection. Reuse its storage
+    # to stage one contiguous BF16 head without another UB allocation.
+    return (
+        "auto checkpoint_bf16 = matrix_work.ReinterpretCast<bfloat16_t>();\n"
+        f"const auto checkpoint_offset = (slot * {page_rows} + "
+        f"(aiv_job % {heads}) * {DIM}) * {DIM};\n"
+        f"AscendC::DataCopy(checkpoint_bf16, state[checkpoint_offset], {DIM * DIM});\n"
+    )
+
+
+def _dma_stride(row_stride, width):
+    # BF16 hardware bursts and gaps use 32-byte blocks.
+    return (row_stride - width) // 16
+
+
+def _load_conv_rows(heads, qkv_stride, history_stride, page_stride, window_size):
+    width = heads * DIM
+    return f"""
+const auto head_col = (aiv_job % {heads}) * {DIM};
+const auto col = band * {width} + head_col;
+const auto history_offset = slot * {page_stride} + col;
+const auto qkv_offset = static_cast<int64_t>(row) * {qkv_stride} + col;
+AscendC::DataCopy(window[band * {window_size}], conv_history[history_offset + first * {history_stride}],
+                 AscendC::DataCopyParams({CARRY}, 8, {_dma_stride(history_stride, DIM)}, 0));
+AscendC::DataCopy(window[band * {window_size} + {CARRY * DIM}], qkv[qkv_offset],
+                 AscendC::DataCopyParams(count, 8, {_dma_stride(qkv_stride, DIM)}, 0));
+"""
+
+
+def _store_conv_rows(heads, history_stride, page_stride, window_size):
+    return f"""
+const auto history_offset = slot * {page_stride} + (output_band * {heads} + aiv_job % {heads}) * {DIM};
+AscendC::DataCopy(conv_history[history_offset], window[output_band * {window_size} + {DIM}],
+                 AscendC::DataCopyParams(count + {CARRY - 1}, 8, 0, {_dma_stride(history_stride, DIM)}));
+"""
+
+
+def _load_gate_rows(heads, f_stride, g_stride, beta_stride):
+    return f"""
+const auto head_col = (aiv_job % {heads}) * {DIM};
+const auto first_row = static_cast<int64_t>(row);
+AscendC::DataCopy(f_bf16, gate_f[first_row * {f_stride} + head_col],
+                 AscendC::DataCopyParams(count, 8, {_dma_stride(f_stride, DIM)}, 0));
+AscendC::DataCopy(g_bf16, gate_g[first_row * {g_stride} + head_col],
+                 AscendC::DataCopyParams(count, 8, {_dma_stride(g_stride, DIM)}, 0));
+AscendC::DataCopy(beta_bf16, beta_raw[first_row * {beta_stride}],
+                 AscendC::DataCopyParams(count, {heads // 16}, {_dma_stride(beta_stride, heads)}, 0));
+"""
+
+
+def _store_verify_rows(heads, tokens):
+    return f"""
+const auto head_index = aiv_job % {heads};
+const auto request_index = static_cast<int64_t>(aiv_job) / {heads};
+const auto record_offset = (request_index * {heads} + head_index) * {tokens * DIM};
+const auto out_offset = (static_cast<int64_t>(row) * {heads} + head_index) * {DIM};
+AscendC::DataCopy(normalized[out_offset], out_bf16,
+                 AscendC::DataCopyParams(count, 8, 0, {_dma_stride(heads * DIM, DIM)}));
+AscendC::DataCopy(correction[record_offset], corr, count * {DIM});
+const AscendC::DataCopyParams record_copy(count, 8, 0, 8);
+AscendC::DataCopy(kg[2 * record_offset], convolved[{tokens * DIM}], record_copy);
+AscendC::DataCopy(kg[2 * record_offset + {DIM}], f_bf16, record_copy);
+"""
+
+
 def _project(vector, offset):
-    return _repeat_mul("matrix_work", "current", vector, (0, 0, offset), (1, 1, 1, 16, 16, 0))
+    low = f"{vector}[{offset}]" if offset else vector
+    high = f"{vector}[{offset + 64}]"
+    args = "static_cast<uint64_t>(64), static_cast<uint8_t>(128), AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 0)"
+    return (
+        "AscendC::SetMaskNorm();\n"
+        f"AscendC::Mul(matrix_work, current, {low}, {args});\n"
+        "AscendC::PipeBarrier<PIPE_V>();\n"
+        f"AscendC::MulAddDst(matrix_work, current[64], {high}, {args});"
+    )
 
 
 # Strides use AscendC's 32-byte hardware blocks. FP32 mask 64 covers
 # one half of the 128-key row. A vector repeat stride of zero reuses it.
-_DECAY_STATE = _repeat_mul("current", "decay", "current", (0, 0, 0), (1, 1, 1, 16, 0, 16))
-_PROJECT_KEY = _project("qk", 128)
-_PROJECT_QUERY = _project("qk", 0)
-# A source block stride of zero reuses the eight BRCB lanes within a row.
-# The source repeat stride of one advances to the next packed correction.
-_STATE_UPDATE = _repeat_mul(
-    "current",
-    "qk",
-    "packed_correction",
-    (0, 128, 0),
-    (1, 1, 0, 16, 0, 1),
-    operation="MulAddDst",
-)
+_PROJECT_KEY = _project("weighted", DIM)
+_PROJECT_QUERY = _project("weighted", 0)
 
 
 class _KernelKey(NamedTuple):
@@ -99,9 +175,53 @@ def _make_kernel(key: _KernelKey):
         slots,
         conv_size,
     ) = key
-    dim, taps, carry, tile_rows = DIM, TAPS, CARRY, STATE_TILE_ROWS
+    # Two persistent AIV lanes per block process independent request/head pairs.
+    blocks = A3_VERIFY_BLOCKS
+    job_definition = f"const auto aiv_job = group * {2 * blocks} + 2 * block + subblock;"
+    dim, taps, carry = DIM, TAPS, CARRY
     width = heads * dim
     conv_width = 3 * width
+    conv_taps = "\nAscendC::PipeBarrier<PIPE_V>();\n".join(_conv_tap(tap) for tap in range(taps))
+    load_bf16_checkpoint = _load_bf16_checkpoint(heads, state_page_rows)
+    cast_checkpoint = (
+        "AscendC::Cast(current, matrix_work.ReinterpretCast<bfloat16_t>(), "
+        f"AscendC::RoundMode::CAST_NONE, {DIM * DIM});"
+    )
+    prior_tokens = tokens - 1
+    coefficient_rows = 2 * prior_tokens + 1
+    decay_history = _repeat_mul(
+        "history_keys",
+        "history_keys",
+        "decay",
+        (0, 0, 0),
+        (1, 1, 1, 16, 16, 0),
+        rows=prior_tokens,
+    )
+    project_history_k = _repeat_mul(
+        "coefficient_work",
+        "history_keys",
+        "qk",
+        (0, 0, dim),
+        (1, 1, 1, 16, 16, 0),
+        rows=prior_tokens,
+    )
+    project_history_q = _repeat_mul(
+        "coefficient_work",
+        "history_keys",
+        "qk",
+        (prior_tokens * dim, 0, 0),
+        (1, 1, 1, 16, 16, 0),
+        rows=prior_tokens,
+    )
+    use_conv_dma = max(_dma_stride(qkv_stride, dim), _dma_stride(conv_row_stride, dim)) <= MAX_DMA_STRIDE
+    use_gate_dma = (
+        max(_dma_stride(f_stride, dim), _dma_stride(g_stride, dim), _dma_stride(beta_stride, heads)) <= MAX_DMA_STRIDE
+    )
+    window_size = (tokens + carry) * dim
+    load_conv_rows = _load_conv_rows(heads, qkv_stride, conv_row_stride, conv_page_stride, window_size)
+    store_conv_rows = _store_conv_rows(heads, conv_row_stride, conv_page_stride, window_size)
+    load_gate_rows = _load_gate_rows(heads, f_stride, g_stride, beta_stride)
+    store_verify_rows = _store_verify_rows(heads, tokens)
     rows = T.symbolic("rows")
     batch = T.symbolic("batch")
     starts_size = T.symbolic("starts_size")
@@ -134,24 +254,27 @@ def _make_kernel(key: _KernelKey):
             correction: T.Tensor((record_capacity, heads, tokens, dim), "float32"),
             kg: T.Tensor((record_capacity, heads, tokens, 2 * dim), "bfloat16"),
         ):
-            with T.Kernel(T.ceildiv(batch * heads, 2), is_npu=True) as (
+            with T.Kernel(blocks, is_npu=True) as (
                 block,
                 subblock,
             ):
-                window = T.alloc_ub((tokens + carry, dim), "bfloat16")
-                filter_bf16 = T.alloc_ub((taps, dim), "bfloat16")
+                window = T.alloc_ub((3 * (tokens + carry), dim), "bfloat16")
+                window_fp32 = T.alloc_ub((tokens + carry, dim), "float32")
+                filter_bf16 = T.alloc_ub((3 * taps, dim), "bfloat16")
                 filter_fp32 = T.alloc_ub((taps, dim), "float32")
-                conv_product = T.alloc_ub((dim,), "float32")
-                conv_accum = T.alloc_ub((dim,), "float32")
+                conv_silu = T.alloc_ub((tokens, dim), "float32")
+                conv_accum = T.alloc_ub((tokens, dim), "float32")
                 convolved = T.alloc_ub((3 * tokens, dim), "bfloat16")
 
                 # The names of these three buffers and qk/decay are used by
                 # the AscendC repeat instructions above.
                 current = T.alloc_ub((dim, dim), "float32")
-                matrix_work = T.alloc_ub((dim, dim), "float32")
-                packed_correction = T.alloc_ub((dim, 8), "float32")
-                state_tile = T.alloc_ub((tile_rows, dim), "bfloat16")
-                state_tile_fp32 = T.alloc_ub((tile_rows, dim), "float32")
+                matrix_work = T.alloc_ub((dim, dim // 2), "float32")
+                prefix_decay = T.alloc_ub((dim,), "float32")
+                weighted = T.alloc_ub((2, dim), "float32")
+                history_keys = T.alloc_ub((prior_tokens, dim), "float32")
+                coefficient_work = T.alloc_ub((coefficient_rows, dim), "float32")
+                coefficients = T.alloc_ub((16,), "float32")
                 qk = T.alloc_ub((2, dim), "float32")
                 square = T.alloc_ub((2, dim), "float32")
                 qk_norm = T.alloc_ub((2,), "float32")
@@ -173,200 +296,290 @@ def _make_kernel(key: _KernelKey):
                 corr = T.alloc_ub((tokens, dim), "float32")
 
                 with T.Scope("V"):
-                    job = 2 * block + subblock
-                    request = job // heads
-                    head = job % heads
-                    start = head * dim
-                    row = query_starts[request]
-                    count = query_starts[request + 1] - row
-                    slot = page_ids[request * index_stride]
-                    if slot > 0 and slot < slots and count > 0 and count <= tokens and row >= 0 and row + count <= rows:
-                        first = T.max(0, T.min(accepted[request] - 1, tokens - 1))
+                    for group in T.serial(T.ceildiv(batch * heads, 2 * blocks)):
+                        job = group * (2 * blocks) + 2 * block + subblock
+                        if job < batch * heads:
+                            T._src_code(job_definition, group, block, subblock)
+                            request = job // heads
+                            head = job % heads
+                            start = head * dim
+                            row = query_starts[request]
+                            count = query_starts[request + 1] - row
+                            slot = page_ids[request * index_stride]
+                            if (
+                                slot > 0
+                                and slot < slots
+                                and count > 0
+                                and count <= tokens
+                                and row >= 0
+                                and row + count <= rows
+                            ):
+                                first = T.max(0, T.min(accepted[request] - 1, tokens - 1))
 
-                        # Each AIV owns one head and its full RMS reduction.
-                        for band in T.serial(3):
-                            col = band * width + start
-                            history_base = slot * conv_page_stride + col
-                            for tap in T.unroll(carry):
-                                source = history_base + (first + tap) * conv_row_stride
-                                T.copy(conv_history[source : source + dim], window[tap, :])
-                            for token in T.serial(count):
-                                source = (row + token) * qkv_stride + col
-                                T.copy(qkv[source : source + dim], window[carry + token, :])
-                            T.copy(conv_weight[:, col : col + dim], filter_bf16)
-                            T.barrier_all()
-                            # Keep raw inputs in the rollback window. Positions
-                            # beyond the current request's window are untouched.
-                            for token in T.serial(count + carry - 1):
-                                dest = history_base + token * conv_row_stride
-                                T.copy(window[token + 1, :], conv_history[dest : dest + dim])
-                            T.tile.cast(filter_fp32, filter_bf16, "CAST_NONE", taps * dim)
-                            T.pipe_barrier("V")
-                            for token in T.serial(count):
-                                T.tile.cast(conv_product, window[token, :], "CAST_NONE", dim)
-                                T.pipe_barrier("V")
-                                T.tile.mul(conv_accum, conv_product, filter_fp32[0, :])
-                                T.pipe_barrier("V")
-                                for tap in T.unroll(1, taps):
-                                    T.tile.cast(conv_product, window[token + tap, :], "CAST_NONE", dim)
+                                # Stage the three convolution bands, gates and checkpoint
+                                # before waiting for the input DMA group.
+                                for band in T.serial(3):
+                                    col = band * width + start
+                                    history_base = slot * conv_page_stride + col
+                                    if use_conv_dma:
+                                        T._src_code(
+                                            load_conv_rows,
+                                            window.access_ptr("w"),
+                                            conv_history.access_ptr("r"),
+                                            qkv.access_ptr("r"),
+                                            row,
+                                            count,
+                                            slot,
+                                            first,
+                                            band,
+                                        )
+                                    else:
+                                        for tap in T.unroll(carry):
+                                            source = history_base + (first + tap) * conv_row_stride
+                                            T.copy(
+                                                conv_history[source : source + dim],
+                                                window[band * (tokens + carry) + tap, :],
+                                            )
+                                        for token in T.serial(count):
+                                            source = (row + token) * qkv_stride + col
+                                            T.copy(
+                                                qkv[source : source + dim],
+                                                window[band * (tokens + carry) + carry + token, :],
+                                            )
+                                    T.copy(
+                                        conv_weight[:, col : col + dim], filter_bf16[band * taps : (band + 1) * taps, :]
+                                    )
+
+                                checkpoint = slot * state_page_rows + head * dim
+                                if state_dtype == "bfloat16":
+                                    T._src_code(
+                                        load_bf16_checkpoint,
+                                        matrix_work.access_ptr("rw"),
+                                        state.access_ptr("r"),
+                                        slot,
+                                    )
+                                else:
+                                    T.copy(state[checkpoint : checkpoint + dim, :], current)
+                                T.copy(a_log, log_a)
+                                T.copy(dt_bias[head, :], bias)
+                                T.copy(norm_weight, weight_raw)
+                                if use_gate_dma:
+                                    T._src_code(
+                                        load_gate_rows,
+                                        f_bf16.access_ptr("w"),
+                                        g_bf16.access_ptr("w"),
+                                        beta_bf16.access_ptr("w"),
+                                        gate_f.access_ptr("r"),
+                                        gate_g.access_ptr("r"),
+                                        beta_raw.access_ptr("r"),
+                                        row,
+                                        count,
+                                    )
+                                else:
+                                    for token in T.serial(count):
+                                        f_base = (row + token) * f_stride + start
+                                        g_base = (row + token) * g_stride + start
+                                        beta_base = (row + token) * beta_stride
+                                        T.copy(gate_f[f_base : f_base + dim], f_bf16[token, :])
+                                        T.copy(gate_g[g_base : g_base + dim], g_bf16[token, :])
+                                        T.copy(beta_raw[beta_base : beta_base + heads], beta_bf16[token, :])
+                                T.tile.fill(ones, 1.0)
+                                T.tile.fill(prefix_decay, 1.0)
+                                T.tile.fill(history_keys, 0.0)
+                                T.barrier_all()
+                                for output_band in T.serial(3):
+                                    history_base = slot * conv_page_stride + output_band * width + start
+                                    # Keep raw inputs in the rollback window. Positions
+                                    # beyond the current request's window are untouched.
+                                    if use_conv_dma:
+                                        T._src_code(
+                                            store_conv_rows,
+                                            conv_history.access_ptr("w"),
+                                            window.access_ptr("r"),
+                                            count,
+                                            slot,
+                                            output_band,
+                                        )
+                                    else:
+                                        for token in T.serial(count + carry - 1):
+                                            dest = history_base + token * conv_row_stride
+                                            T.copy(
+                                                window[output_band * (tokens + carry) + token + 1, :],
+                                                conv_history[dest : dest + dim],
+                                            )
+                                    T.tile.cast(
+                                        filter_fp32, filter_bf16[output_band * taps, :], "CAST_NONE", taps * dim
+                                    )
+                                    T.tile.cast(
+                                        window_fp32,
+                                        window[output_band * (tokens + carry), :],
+                                        "CAST_NONE",
+                                        (count + carry) * dim,
+                                    )
+                                    if count < tokens:
+                                        T.tile.fill(conv_accum, 0.0)
                                     T.pipe_barrier("V")
-                                    T.tile.mul_add_dst(conv_accum, conv_product, filter_fp32[tap, :])
+                                    T._src_code(
+                                        conv_taps,
+                                        conv_accum.access_ptr("rw"),
+                                        window_fp32.access_ptr("r"),
+                                        filter_fp32.access_ptr("r"),
+                                        count,
+                                    )
                                     T.pipe_barrier("V")
-                                T.tile.silu(conv_product, conv_accum)
-                                T.pipe_barrier("V")
-                                T.tile.cast(
-                                    convolved[band * tokens + token, :],
-                                    conv_product,
-                                    "CAST_RINT",
-                                    dim,
+                                    T.tile.silu(conv_silu, conv_accum)
+                                    T.pipe_barrier("V")
+                                    T.tile.cast(convolved[output_band * tokens, :], conv_silu, "CAST_RINT", count * dim)
+                                    T.pipe_barrier("V")
+
+                                if state_dtype == "bfloat16":
+                                    T._src_code(cast_checkpoint, current.access_ptr("w"), matrix_work.access_ptr("r"))
+                                T.tile.exp(log_a, log_a)
+                                if norm_dtype == "bfloat16":
+                                    T.tile.cast(weight, weight_raw, "CAST_NONE", dim)
+                                else:
+                                    T.copy(weight_raw, weight)
+                                T.barrier_all()
+
+                                # Keep FP32 sqrt and division for native-path parity.
+                                for token in T.serial(count):
+                                    T.tile.cast(qk[0, :], convolved[token, :], "CAST_NONE", dim)
+                                    T.tile.cast(qk[1, :], convolved[tokens + token, :], "CAST_NONE", dim)
+                                    T.tile.cast(v, convolved[2 * tokens + token, :], "CAST_NONE", dim)
+                                    T.tile.cast(decay, f_bf16[token, :], "CAST_NONE", dim)
+                                    T.tile.cast(output_gate, g_bf16[token, :], "CAST_NONE", dim)
+                                    T.tile.cast(beta, beta_bf16[token, :], "CAST_NONE", heads)
+                                    T.pipe_barrier("V")
+
+                                    T.tile.mul(square, qk, qk)
+                                    T.tile.add(decay, decay, bias)
+                                    T.tile.mul(output_gate, output_gate, -1.0)
+                                    T.tile.mul(beta, beta, -1.0)
+                                    T.pipe_barrier("V")
+                                    T.reduce_sum(square, qk_norm, dim=-1)
+                                    T.tile.mul(decay, decay, -log_a[head])
+                                    T.tile.exp(output_gate, output_gate)
+                                    T.tile.exp(beta, beta)
+                                    T.pipe_barrier("V")
+                                    T.tile.sqrt(qk_norm, qk_norm)
+                                    T.tile.exp(decay, decay)
+                                    T.tile.add(output_gate, output_gate, 1.0)
+                                    T.tile.add(beta, beta, 1.0)
+                                    T.pipe_barrier("V")
+                                    T.tile.add(decay, decay, 1.0)
+                                    T.tile.div(qk_norm, ones[:2], qk_norm)
+                                    T.tile.div(output_gate, ones, output_gate)
+                                    T.tile.div(beta, ones[:heads], beta)
+                                    T.barrier_all()
+                                    T.tile.div(decay, ones, decay)
+                                    T.tile.mul(
+                                        qk[0, :],
+                                        qk[0, :],
+                                        T.if_then_else(qk_norm[0] < float("inf"), qk_norm[0] * dim**-0.5, 1.0),
+                                    )
+                                    T.tile.mul(
+                                        qk[1, :],
+                                        qk[1, :],
+                                        T.if_then_else(qk_norm[1] < float("inf"), qk_norm[1], 1.0),
+                                    )
+                                    T.pipe_barrier("V")
+                                    T.tile.mul(decay, decay, lower_bound)
+                                    T.pipe_barrier("V")
+                                    T.tile.exp(decay, decay)
+                                    T.pipe_barrier("V")
+
+                                    # Project the immutable checkpoint with cumulative decay.
+                                    # Each earlier correction remains a rank-one update.
+                                    T.tile.mul(prefix_decay, prefix_decay, decay)
+                                    T._src_code(decay_history, history_keys.access_ptr("rw"), decay.access_ptr("r"))
+                                    T.tile.mul(coefficient_work[2 * prior_tokens, :], qk[0, :], qk[1, :])
+                                    T.pipe_barrier("V")
+                                    T.tile.mul(weighted[0, :], qk[0, :], prefix_decay)
+                                    T.tile.mul(weighted[1, :], qk[1, :], prefix_decay)
+                                    T._src_code(
+                                        project_history_k,
+                                        coefficient_work.access_ptr("w"),
+                                        history_keys.access_ptr("r"),
+                                        qk.access_ptr("r"),
+                                    )
+                                    T._src_code(
+                                        project_history_q,
+                                        coefficient_work.access_ptr("w"),
+                                        history_keys.access_ptr("r"),
+                                        qk.access_ptr("r"),
+                                    )
+                                    T.pipe_barrier("V")
+                                    T.reduce_sum(coefficient_work, coefficients[:coefficient_rows], dim=-1)
+                                    T._src_code(
+                                        _PROJECT_KEY,
+                                        matrix_work.access_ptr("w"),
+                                        current.access_ptr("r"),
+                                        weighted.access_ptr("r"),
+                                    )
+                                    T.pipe_barrier("V")
+                                    T.reduce_sum(matrix_work, corr[token, :], dim=-1)
+                                    T.pipe_barrier("V")
+                                    T._src_code(
+                                        _PROJECT_QUERY,
+                                        matrix_work.access_ptr("w"),
+                                        current.access_ptr("r"),
+                                        weighted.access_ptr("r"),
+                                    )
+                                    T.pipe_barrier("V")
+                                    T.reduce_sum(matrix_work, out, dim=-1)
+                                    T.barrier_all()
+                                    for prior in T.serial(token):
+                                        T.tile.axpy(corr[token, :], corr[prior, :], coefficients[prior])
+                                        T.tile.axpy(out, corr[prior, :], coefficients[prior_tokens + prior])
+                                        T.pipe_barrier("V")
+                                    T.tile.sub(corr[token, :], v, corr[token, :])
+                                    T.pipe_barrier("V")
+                                    T.tile.mul(corr[token, :], corr[token, :], beta[head])
+                                    if token + 1 < count:
+                                        T.tile.mul(history_keys[token, :], qk[1, :], 1.0)
+                                    T.pipe_barrier("V")
+                                    T.tile.axpy(out, corr[token, :], coefficients[2 * prior_tokens])
+                                    T.pipe_barrier("V")
+
+                                    # Preserve the BF16 boundary between the two native ops.
+                                    T.tile.cast(out_bf16[token, :], out, "CAST_RINT", dim)
+                                    T.pipe_barrier("V")
+                                    T.tile.cast(out, out_bf16[token, :], "CAST_NONE", dim)
+                                    T.pipe_barrier("V")
+                                    T.tile.mul(square[0, :], out, out)
+                                    T.pipe_barrier("V")
+                                    T.reduce_sum(square[0, :], rms)
+                                    T.pipe_barrier("V")
+                                    T.tile.mul(rms, rms, 1.0 / dim)
+                                    T.pipe_barrier("V")
+                                    T.tile.add(rms, rms, eps)
+                                    T.pipe_barrier("V")
+                                    T.tile.sqrt(rms, rms)
+                                    T.pipe_barrier("V")
+                                    T.tile.div(rms, ones[:1], rms)
+                                    T.barrier_all()
+                                    T.tile.mul(out, out, rms[0])
+                                    T.pipe_barrier("V")
+                                    T.tile.mul(out, out, weight)
+                                    T.pipe_barrier("V")
+                                    T.tile.mul(out, out, output_gate)
+                                    T.pipe_barrier("V")
+                                    T.tile.cast(out_bf16[token, :], out, "CAST_RINT", dim)
+                                    T.pipe_barrier("V")
+
+                                T._src_code(
+                                    store_verify_rows,
+                                    normalized.access_ptr("w"),
+                                    correction.access_ptr("w"),
+                                    kg.access_ptr("w"),
+                                    out_bf16.access_ptr("r"),
+                                    corr.access_ptr("r"),
+                                    convolved.access_ptr("r"),
+                                    f_bf16.access_ptr("r"),
+                                    row,
+                                    count,
                                 )
-                                T.pipe_barrier("V")
-                            T.barrier_all()
-
-                        checkpoint = slot * state_page_rows + head * dim
-                        if state_dtype == "bfloat16":
-                            for tile in T.serial(dim // tile_rows):
-                                first_v = tile * tile_rows
-                                source = checkpoint + first_v
-                                T.copy(state[source : source + tile_rows, :], state_tile)
                                 T.barrier_all()
-                                T.tile.cast(state_tile_fp32, state_tile, "CAST_NONE", tile_rows * dim)
-                                T.pipe_barrier("V")
-                                T.copy(state_tile_fp32, current[first_v : first_v + tile_rows, :])
-                                T.barrier_all()
-                        else:
-                            T.copy(state[checkpoint : checkpoint + dim, :], current)
-                        T.copy(a_log, log_a)
-                        T.copy(dt_bias[head, :], bias)
-                        T.copy(norm_weight, weight_raw)
-                        for token in T.serial(count):
-                            f_base = (row + token) * f_stride + start
-                            g_base = (row + token) * g_stride + start
-                            beta_base = (row + token) * beta_stride
-                            T.copy(gate_f[f_base : f_base + dim], f_bf16[token, :])
-                            T.copy(gate_g[g_base : g_base + dim], g_bf16[token, :])
-                            T.copy(beta_raw[beta_base : beta_base + heads], beta_bf16[token, :])
-                        T.tile.fill(ones, 1.0)
-                        T.barrier_all()
-                        T.tile.exp(log_a, log_a)
-                        if norm_dtype == "bfloat16":
-                            T.tile.cast(weight, weight_raw, "CAST_NONE", dim)
-                        else:
-                            T.copy(weight_raw, weight)
-                        T.barrier_all()
-
-                        for token in T.serial(count):
-                            T.tile.cast(qk[0, :], convolved[token, :], "CAST_NONE", dim)
-                            T.tile.cast(qk[1, :], convolved[tokens + token, :], "CAST_NONE", dim)
-                            T.tile.cast(v, convolved[2 * tokens + token, :], "CAST_NONE", dim)
-                            T.tile.cast(decay, f_bf16[token, :], "CAST_NONE", dim)
-                            T.tile.cast(output_gate, g_bf16[token, :], "CAST_NONE", dim)
-                            T.tile.cast(beta, beta_bf16[token, :], "CAST_NONE", heads)
-                            T.pipe_barrier("V")
-
-                            T.tile.mul(square, qk, qk)
-                            T.tile.add(decay, decay, bias)
-                            T.tile.mul(output_gate, output_gate, -1.0)
-                            T.tile.mul(beta, beta, -1.0)
-                            T.pipe_barrier("V")
-                            T.reduce_sum(square, qk_norm, dim=-1)
-                            T.tile.mul(decay, decay, -log_a[head])
-                            T.tile.exp(output_gate, output_gate)
-                            T.tile.exp(beta, beta)
-                            T.pipe_barrier("V")
-                            T.tile.sqrt(qk_norm, qk_norm)
-                            T.tile.exp(decay, decay)
-                            T.tile.add(output_gate, output_gate, 1.0)
-                            T.tile.add(beta, beta, 1.0)
-                            T.pipe_barrier("V")
-                            T.tile.add(decay, decay, 1.0)
-                            T.tile.div(qk_norm, ones[:2], qk_norm)
-                            T.tile.div(output_gate, ones, output_gate)
-                            T.tile.div(beta, ones[:heads], beta)
-                            T.barrier_all()
-                            T.tile.div(decay, ones, decay)
-                            T.tile.mul(
-                                qk[0, :],
-                                qk[0, :],
-                                T.if_then_else(qk_norm[0] < float("inf"), qk_norm[0] * dim**-0.5, 1.0),
-                            )
-                            T.tile.mul(
-                                qk[1, :],
-                                qk[1, :],
-                                T.if_then_else(qk_norm[1] < float("inf"), qk_norm[1], 1.0),
-                            )
-                            T.pipe_barrier("V")
-                            T.tile.mul(decay, decay, lower_bound)
-                            T.pipe_barrier("V")
-                            T.tile.exp(decay, decay)
-                            T.pipe_barrier("V")
-
-                            T._src_code(_DECAY_STATE, current.access_ptr("rw"), decay.access_ptr("r"))
-                            T.pipe_barrier("V")
-                            T._src_code(
-                                _PROJECT_KEY,
-                                matrix_work.access_ptr("w"),
-                                current.access_ptr("r"),
-                                qk.access_ptr("r"),
-                            )
-                            T.pipe_barrier("V")
-                            T.reduce_sum(matrix_work, corr[token, :], dim=-1)
-                            T.pipe_barrier("V")
-                            T.tile.sub(corr[token, :], v, corr[token, :])
-                            T.pipe_barrier("V")
-                            T.tile.mul(corr[token, :], corr[token, :], beta[head])
-                            T.pipe_barrier("V")
-                            T.tile.brcb_experiment(packed_correction, corr[token, :], dim // 8, 1, 8)
-                            T.pipe_barrier("V")
-                            T._src_code(
-                                _STATE_UPDATE,
-                                current.access_ptr("rw"),
-                                qk.access_ptr("r"),
-                                packed_correction.access_ptr("r"),
-                            )
-                            T.pipe_barrier("V")
-                            T._src_code(
-                                _PROJECT_QUERY,
-                                matrix_work.access_ptr("w"),
-                                current.access_ptr("r"),
-                                qk.access_ptr("r"),
-                            )
-                            T.pipe_barrier("V")
-                            T.reduce_sum(matrix_work, out, dim=-1)
-                            T.pipe_barrier("V")
-
-                            # Preserve the BF16 boundary between the two native ops.
-                            T.tile.cast(out_bf16[token, :], out, "CAST_RINT", dim)
-                            T.pipe_barrier("V")
-                            T.tile.cast(out, out_bf16[token, :], "CAST_NONE", dim)
-                            T.pipe_barrier("V")
-                            T.tile.mul(square[0, :], out, out)
-                            T.pipe_barrier("V")
-                            T.reduce_sum(square[0, :], rms)
-                            T.pipe_barrier("V")
-                            T.tile.mul(rms, rms, 1.0 / dim)
-                            T.pipe_barrier("V")
-                            T.tile.add(rms, rms, eps)
-                            T.pipe_barrier("V")
-                            T.tile.sqrt(rms, rms)
-                            T.pipe_barrier("V")
-                            T.tile.div(rms, ones[:1], rms)
-                            T.barrier_all()
-                            T.tile.mul(out, out, rms[0])
-                            T.pipe_barrier("V")
-                            T.tile.mul(out, out, weight)
-                            T.pipe_barrier("V")
-                            T.tile.mul(out, out, output_gate)
-                            T.pipe_barrier("V")
-                            T.tile.cast(out_bf16[token, :], out, "CAST_RINT", dim)
-                            T.pipe_barrier("V")
-
-                        for token in T.serial(count):
-                            T.copy(out_bf16[token, :], normalized[row + token, start : start + dim])
-                            T.copy(corr[token, :], correction[request, head, token, :])
-                            T.copy(convolved[tokens + token, :], kg[request, head, token, :dim])
-                            T.copy(f_bf16[token, :], kg[request, head, token, dim:])
-                        T.barrier_all()
 
         return main
 
