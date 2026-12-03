@@ -12,7 +12,8 @@ from vllm_ascend.utils import vllm_version_is
 
 
 @pytest.mark.parametrize("needs_output_buffer", [False, True])
-def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, needs_output_buffer):
+@pytest.mark.parametrize("fused_norm", [False, True])
+def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, needs_output_buffer, fused_norm):
     monkeypatch.setattr(torch.accelerator, "is_available", lambda: False)
     layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
     torch.nn.Module.__init__(layer)
@@ -28,12 +29,14 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
         padded = torch.nn.functional.pad(hidden, (0, 0, 0, 1))
         return padded * 2, torch.zeros(1, 3, 1, 4), torch.zeros(1, 3, 1), torch.zeros(3, 1, 4)
 
-    def core(qkv_proj_states, g1, beta, core_attn_out):
+    def core(qkv_proj_states, g1, beta, core_attn_out, output_gate):
         seen.append(("core", context.attn_metadata))
+        assert output_gate.shape == (3, 1, 4)
         if context.attn_metadata is None:
             core_attn_out.zero_()
-        else:
-            core_attn_out.copy_(qkv_proj_states.view(1, 3, 1, 4))
+            return False
+        core_attn_out.copy_(qkv_proj_states.view(1, 3, 1, 4))
+        return fused_norm
 
     def norm(output, gate):
         seen.append(("norm", context.attn_metadata))
@@ -60,8 +63,9 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
             torch.testing.assert_close(compiled(hidden, torch.arange(2)), hidden * 6)
     finally:
         library._destroy()
-    assert seen == [
-        (stage, metadata) for metadata in (None, {"live": True}) for stage in ("projection", "core", "norm", "output")
+    live_stages = ("projection", "core", "output") if fused_norm else ("projection", "core", "norm", "output")
+    assert seen == [(stage, None) for stage in ("projection", "core", "norm", "output")] + [
+        (stage, {"live": True}) for stage in live_stages
     ]
 
 
@@ -153,7 +157,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         layer.o_proj = projection
     seen = []
 
-    def run_kda(qkv_proj_states, g1, beta, core_attn_out):
+    def run_kda(qkv_proj_states, g1, beta, core_attn_out, output_gate):
         seen.extend(qkv_proj_states[:, 0].tolist())
         core_attn_out[0, :, 0, 0] = qkv_proj_states[:, 0]
         core_attn_out[0, :, 0, 1].zero_()
@@ -233,7 +237,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     state: dict[str, float] = {}
 
-    def recurrent(qkv_proj_states, g1, beta, core_attn_out):
+    def recurrent(qkv_proj_states, g1, beta, core_attn_out, output_gate):
         # A CPU recurrence makes stale or misordered request state observable;
         # the device convolution and KDA kernels are outside this routing test.
         assert qkv_proj_states.shape[0] == len(metadata.request_ids)

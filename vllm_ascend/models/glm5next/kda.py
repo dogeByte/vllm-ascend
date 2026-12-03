@@ -35,10 +35,12 @@ from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
 )
+from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.distributed.parallel_state import get_qkv_iproj_tp_group
 from vllm_ascend.models.glm5next.kda_input_projection_tp import KDAInputProjectionTP
 from vllm_ascend.models.glm5next.ops.causal_conv1d import causal_conv1d
 from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_kda, recurrent_kda
+from vllm_ascend.models.glm5next.ops.shortconv_kda_norm import try_shortconv_kda_norm
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
@@ -536,6 +538,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Process-global conv-state layout, resolved once here instead of on
         # every _forward_core call (it reads an env-derived flag each time).
         self._conv_state_dim_first = is_conv_state_dim_first()
+        transfer = vllm_config.kv_transfer_config
+        self._use_fused_verify = (
+            self.use_recoverssm
+            and self.pcp_size == 1
+            and (transfer is None or transfer.kv_role == "kv_consumer")
+            and get_current_hardware_profile().supports(HardwareCapability.TILELANG_KDA_VERIFY)
+        )
         # Piecewise graph capture needs a graph-owned output address for the
         # eager KDA op between captured segments. Other modes can return the
         # op's own output and skip a hidden_size-wide copy per layer.
@@ -648,13 +657,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 device=hidden_states.device,
             )
         # Keep the layer's dispatch outside piecewise graph compilation.
-        self._forward_core(
+        normalized = self._forward_core(
             qkv_proj_states=qkv,
             g1=g1,
             beta=beta,
             core_attn_out=core_attn_out,
+            output_gate=g2,
         )
-        core_attn_out = self.o_norm(core_attn_out, g2)
+        if not normalized:
+            core_attn_out = self.o_norm(core_attn_out, g2)
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:
@@ -694,7 +705,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+        output_gate: torch.Tensor | None = None,
+    ) -> bool | None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
@@ -724,10 +736,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Safe-gate checkpoints use the bounded sigmoid variant.
         lower_bound = self.kda_lower_bound
 
-        qkv_proj_states = qkv_proj_states[:num_actual_tokens]
-        g1 = g1[:, :num_actual_tokens]
-        beta = beta[:, :num_actual_tokens]
-
         conv_state, recurrent_state = self.kv_cache
         # AscendC consumes [cache, state_len, dim]. Preserve the original storage.
         # Layout is process-global and resolved once at init (see __init__).
@@ -739,6 +747,53 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # channel dim preserves the independent q/k/v convolutions.
         conv_weights = self._merged_conv_weight
         assert conv_weights is not None, "KDA convolution weights must be processed before forward"
+
+        # Pure verification uses packed token order. Keep the graph's full
+        # projection buffers and guard its padding using live device metadata.
+        if (
+            output_gate is not None
+            and self._use_fused_verify
+            and use_spec
+            and attn_metadata_narrowed.num_prefills == 0
+            and attn_metadata_narrowed.num_decodes == 0
+            and (non_spec_token_indx is None or non_spec_token_indx.numel() == 0)
+        ):
+            records = self.recoverssm_records
+            conv_meta = attn_metadata_narrowed.spec_decode_metadata.spec_causal_conv1d
+            if (
+                records is not None
+                and records.decay_cache is None
+                and records.normalized_key_cache is None
+                and conv_meta.num_accepted_tokens is not None
+                and self.o_norm.weight is not None
+                and try_shortconv_kda_norm(
+                    qkv_proj_states,
+                    g1[0],
+                    beta[0],
+                    output_gate,
+                    conv_state,
+                    conv_weights,
+                    recurrent_state,
+                    conv_meta.query_start_loc,
+                    conv_meta.cache_indices,
+                    conv_meta.num_accepted_tokens,
+                    self.A_log.reshape(-1),
+                    self.dt_bias.view(self.local_num_heads, self.head_dim),
+                    self.o_norm.weight,
+                    core_attn_out[0],
+                    records.correction,
+                    records.key_gate,
+                    lower_bound=lower_bound,
+                    eps=self.o_norm.eps,
+                    clear_output=self.projection_tp is None,
+                )
+            ):
+                maybe_save_kv_layer_to_connector(self.prefix, [])
+                return True
+
+        qkv_proj_states = qkv_proj_states[:num_actual_tokens]
+        g1 = g1[:, :num_actual_tokens]
+        beta = beta[:, :num_actual_tokens]
 
         # Split projections / gating into spec (draft-verify) and non-spec token
         # groups when speculative decoding is active. Spec tokens carry

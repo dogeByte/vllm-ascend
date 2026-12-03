@@ -1088,6 +1088,13 @@ For DP>1, the launcher executes the role script without filtering.
       QKV input-projection TP is 8 and output-projection TP is 1.
       Recompute scheduling is enabled through
       `scheduler_config.recompute_scheduler_enable` in `--additional-config`.
+    - Decode can fuse KDA short convolution, ReplaySSM target verification,
+      and gated RMSNorm with [TileLang-Ascend](https://github.com/tile-ai/tilelang-ascend/tree/9b5ac505c801ce038e31cc8ab6f1f83e14df1497).
+      The fused path uses the existing graph settings and enables on pure
+      speculative verification batches with supported cache layouts when the
+      AscendC TileLang kernel is available. Other batches use the native path.
+      To run this example with EPLB disabled, remove `--enable-eplb` and
+      `--eplb-config` from the Prefill command and keep expert parallelism enabled.
     - Both roles allow up to seven images per prompt and disable video input.
     - `MooncakeConnectorV2` uses `kv_producer` and engine ID `0` on Prefill,
       and `kv_consumer` and engine ID `1` on Decode. These IDs identify the
