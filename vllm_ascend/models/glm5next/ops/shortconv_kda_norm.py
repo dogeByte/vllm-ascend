@@ -17,6 +17,7 @@ DIM = 128
 TAPS = 4
 CARRY = TAPS - 1
 STATE_TILE_ROWS = 16
+MAX_COPY_ELEMENTS = (1 << 31) - 1
 
 
 def _repeat_mul(destination, left, right, offsets, strides, rows=128, *, operation="Mul"):
@@ -185,7 +186,7 @@ def _make_kernel(key: _KernelKey):
                         # Each AIV owns one head and its full RMS reduction.
                         for band in T.serial(3):
                             col = band * width + start
-                            history_base = T.Cast("int64", slot) * conv_page_stride + col
+                            history_base = slot * conv_page_stride + col
                             for tap in T.unroll(carry):
                                 source = history_base + (first + tap) * conv_row_stride
                                 T.copy(conv_history[source : source + dim], window[tap, :])
@@ -222,7 +223,7 @@ def _make_kernel(key: _KernelKey):
                                 T.pipe_barrier("V")
                             T.barrier_all()
 
-                        checkpoint = T.Cast("int64", slot) * state_page_rows + head * dim
+                        checkpoint = slot * state_page_rows + head * dim
                         if state_dtype == "bfloat16":
                             for tile in T.serial(dim // tile_rows):
                                 first_v = tile * tile_rows
@@ -492,6 +493,11 @@ def try_shortconv_kda_norm(
 
     conv_page_stride, conv_row_stride, conv_channel_stride = conv_history.stride()
     history_span = (history - 1) * conv_row_stride + conv_width
+    conv_size = (slots - 1) * conv_page_stride + history_span
+    state_size = (slots - 1) * checkpoint.stride(0) + heads * dim * dim
+    # AscendC's copy lowering requires 32-bit slice indices.
+    if max(conv_size, state_size) > MAX_COPY_ELEMENTS:
+        return False
     if (
         conv_history.shape[1:] != (history, conv_width)
         or conv_history.dtype != bf16
@@ -520,7 +526,7 @@ def try_shortconv_kda_norm(
         checkpoint.stride(0) // dim,
         page_ids.stride(0),
         slots,
-        (slots - 1) * conv_page_stride + history_span,
+        conv_size,
     )
     kernel = _load_kernel(key)
     if kernel is None:
