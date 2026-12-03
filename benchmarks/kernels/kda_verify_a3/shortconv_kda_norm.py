@@ -102,6 +102,7 @@ def _make_kernel(lower_bound, eps, state_dtype):
                 matrix_work = T.alloc_ub((dim, dim), "float32")
                 packed_correction = T.alloc_ub((dim, 8), "float32")
                 state_tile = T.alloc_ub((tile_rows, dim), "bfloat16")
+                state_tile_fp32 = T.alloc_ub((tile_rows, dim), "float32")
                 qk = T.alloc_ub((2, dim), "float32")
                 square = T.alloc_ub((2, dim), "float32")
                 qk_norm = T.alloc_ub((2,), "float32")
@@ -178,12 +179,9 @@ def _make_kernel(lower_bound, eps, state_dtype):
                                 state_tile,
                             )
                             T.barrier_all()
-                            T.tile.cast(
-                                current[first_v : first_v + tile_rows, :],
-                                state_tile,
-                                "CAST_NONE",
-                                tile_rows * dim,
-                            )
+                            T.tile.cast(state_tile_fp32, state_tile, "CAST_NONE", tile_rows * dim)
+                            T.pipe_barrier("V")
+                            T.copy(state_tile_fp32, current[first_v : first_v + tile_rows, :])
                             T.barrier_all()
                     else:
                         T.copy(state[request, head, :, :], current)
