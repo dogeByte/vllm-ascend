@@ -200,6 +200,8 @@ class HardwareCapability(Enum):
     STANDARD_WORKER_PATCHES = auto()
     # Legacy implementation selector: install the standard Mamba platform patch.
     STANDARD_MAMBA_PATCH = auto()
+    # A3 AscendC TileLang dialect for the fused ShortConv/KDA verify/norm kernel.
+    TILELANG_KDA_VERIFY = auto()
     # Reserved contract for the A5 SwiGLU OAI MX-quant path; it currently has no consumer.
     SWIGLU_OAI_MX_QUANT = auto()
     # Use the Triton batch-memcpy kernel for Mamba state copies.
@@ -472,6 +474,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
                 HardwareCapability.FLASH_ATTN_NPU_3,
                 HardwareCapability.MOE_DISPATCH_EXTRA_ARGS,
                 HardwareCapability.NPU_TOP_K_TOP_P,
+                HardwareCapability.TILELANG_KDA_VERIFY,
             },
         ),
         AscendDeviceType._310P: HardwareProfile(

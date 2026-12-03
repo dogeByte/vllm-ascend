@@ -1,0 +1,6 @@
+pr: 1
+entries:
+  - category: feature
+    text: GLM-5.3-Flash on A3 can use an optional TileLang kernel to fuse ShortConv, ReplaySSM target verification, and gated RMSNorm for speculative Decode.
+    model: glm-5.3-flash
+    hardware: [A3]
