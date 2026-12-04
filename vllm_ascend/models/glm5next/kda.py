@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -49,6 +49,8 @@ from vllm_ascend.utils import is_internal_npu_format
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+
+_FLA_POST_CONV_VERIFY_SHAPE = (64, 128, 6)  # Local heads, head dimension, Verify window.
 
 
 def prepare_glm_pcp_config(vllm_config):
@@ -353,6 +355,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     conv_size: int
     _merged_conv_weight: torch.Tensor | None
     _verify_conv_weight: torch.Tensor | None = None
+    _fla_post_conv_verify_op = None
 
     def get_state_dtype(
         self,
@@ -530,13 +533,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
 
         compilation_config = get_current_vllm_config().compilation_config
-        self._use_fla_verify = (
+        use_fla_verify = (
             self.use_recoverssm
             and get_ascend_config().kda_verify_backend == "fla"
-            and self.projection_tp is None
             and self.pcp_size == 1
             and vllm_config.lora_config is None
-            and not compilation_config.cudagraph_mode.has_full_cudagraphs()
+        )
+        graph_mode = compilation_config.cudagraph_mode
+        self._use_fla_verify = use_fla_verify and self.projection_tp is None and not graph_mode.has_full_cudagraphs()
+        self._use_fla_post_conv_verify = (
+            use_fla_verify
+            and graph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and (self.local_num_heads, self.head_dim, self.num_spec + 1) == _FLA_POST_CONV_VERIFY_SHAPE
         )
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
@@ -574,6 +582,15 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             self._merged_conv_weight = merged
         else:
             self._merged_conv_weight.copy_(merged)
+
+        if getattr(self, "_use_fla_post_conv_verify", False) and act_dtype == torch.bfloat16:
+            try:
+                from fla_npu.ops.ascendc import npu_glm_kda_verify_post_conv
+            except ImportError as exc:
+                raise RuntimeError(
+                    "FULL_DECODE_ONLY with kda_verify_backend='fla' requires npu_glm_kda_verify_post_conv"
+                ) from exc
+            self._fla_post_conv_verify_op = npu_glm_kda_verify_post_conv
 
         if getattr(self, "_use_fla_verify", False):
             projections = (self.in_proj_qkvbfg_a, self.f_b_proj, self.g_b_proj, self.o_proj)
@@ -751,13 +768,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 device=hidden_states.device,
             )
         # Keep the layer's dispatch outside piecewise graph compilation.
-        self._forward_core(
+        gated_output = self._forward_core(
             qkv_proj_states=qkv,
             g1=g1,
             beta=beta,
             core_attn_out=core_attn_out,
+            output_gate=g2,
         )
-        core_attn_out = self.o_norm(core_attn_out, g2)
+        core_attn_out = self.o_norm(core_attn_out, g2) if gated_output is None else gated_output
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:
@@ -797,7 +815,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+        output_gate: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
@@ -934,6 +953,41 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             if self.use_recoverssm:
                 records = self.recoverssm_records
                 assert records is not None
+                if (
+                    self._fla_post_conv_verify_op is not None
+                    and output_gate is not None
+                    and attn_metadata_narrowed.num_decodes == attn_metadata_narrowed.num_prefills == 0
+                    and qkv_spec.dtype == g1_spec.dtype == beta_spec.dtype == output_gate.dtype == torch.bfloat16
+                    and recurrent_state.dtype in (torch.bfloat16, torch.float32)
+                    and spec_state_indices_tensor.size(0) <= records.correction.size(0)
+                ):
+                    # Use the same path in eager warmup and actual graph capture.
+                    tokens = qkv_spec.size(0)
+                    gated = self._fla_post_conv_verify_op(
+                        qkv_spec,
+                        g1_spec[0],
+                        output_gate[:tokens],
+                        beta_spec[0],
+                        self.A_log.reshape(-1),
+                        self.dt_bias,
+                        self.o_norm.weight,
+                        recurrent_state,
+                        spec_query_start_loc,
+                        spec_state_indices_tensor[:, 0],
+                        records.correction,
+                        records.key_gate,
+                        records.decay_cache,
+                        records.normalized_key_cache,
+                        lower_bound=lower_bound,
+                        norm_eps=self.o_norm.eps,
+                    )
+                    maybe_save_kv_layer_to_connector(self.prefix, [])
+                    if tokens == core_attn_out.size(1):
+                        return gated.unsqueeze(0)
+                    # Projection TP may reserve extra rows for another DP rank.
+                    core_attn_out[:, tokens:].zero_()
+                    core_attn_out[0, :tokens].copy_(gated)
+                    return core_attn_out
                 # One paged checkpoint per request; verification only records
                 # compact updates. MRV2 commits after rejection sampling.
                 spec_output = kda_recoverssm_verify(

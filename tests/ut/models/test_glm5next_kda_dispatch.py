@@ -27,7 +27,7 @@ def test_projection_tp_uses_shared_kda_boundary_with_live_metadata(monkeypatch, 
         padded = torch.nn.functional.pad(hidden, (0, 0, 0, 1))
         return padded * 2, torch.zeros(1, 3, 1, 4), torch.zeros(1, 3, 1), torch.zeros(3, 1, 4)
 
-    def core(qkv_proj_states, g1, beta, core_attn_out):
+    def core(qkv_proj_states, g1, beta, core_attn_out, output_gate):
         seen.append(("core", context.attn_metadata))
         if context.attn_metadata is None:
             core_attn_out.zero_()
@@ -152,7 +152,7 @@ def test_kda_pcp_restores_global_order_and_returns_local_output(
         layer.o_proj = projection
     seen = []
 
-    def run_kda(qkv_proj_states, g1, beta, core_attn_out):
+    def run_kda(qkv_proj_states, g1, beta, core_attn_out, output_gate):
         seen.extend(qkv_proj_states[:, 0].tolist())
         core_attn_out[0, :, 0, 0] = qkv_proj_states[:, 0]
         core_attn_out[0, :, 0, 1].zero_()
@@ -232,7 +232,7 @@ def test_kda_decode_advances_state_when_request_ownership_changes(monkeypatch, r
     monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
     state: dict[str, float] = {}
 
-    def recurrent(qkv_proj_states, g1, beta, core_attn_out):
+    def recurrent(qkv_proj_states, g1, beta, core_attn_out, output_gate):
         # A CPU recurrence makes stale or misordered request state observable;
         # the device convolution and KDA kernels are outside this routing test.
         assert qkv_proj_states.shape[0] == len(metadata.request_ids)
@@ -515,7 +515,18 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     query = query + torch.arange(128, dtype=torch.bfloat16)[None, :] / 128
     qkv = torch.cat((query, query + 8, query + 16), dim=-1)
     out = torch.full((1, tokens + 1, 1, 128), float("nan"), dtype=torch.bfloat16)
-    layer._forward_core(qkv, torch.zeros(1, tokens, 1, 128), torch.zeros(1, tokens, 1), out)
+    if recover and not spec_only:
+        layer._fla_post_conv_verify_op = Mock()
+    result = layer._forward_core(
+        qkv,
+        torch.zeros(1, tokens, 1, 128),
+        torch.zeros(1, tokens, 1),
+        out,
+        output_gate=torch.zeros_like(out[0]),
+    )
+    assert result is None
+    if recover and not spec_only:
+        layer._fla_post_conv_verify_op.assert_not_called()
     expected = query * 3
     recurrent_tokens = 2 if speculative else 1
     expected[:recurrent_tokens] = query[:recurrent_tokens] * 2
@@ -541,6 +552,122 @@ def test_decode_and_prefill_use_their_own_metadata_and_merge_outputs(
     if not spec_only:
         expected_execution_events.append("state_write")
     assert events == [("load", "layer"), "compute", *expected_execution_events, "save"]
+
+
+def test_full_decode_post_conv_preserves_paged_state_and_projection_padding(monkeypatch):
+    heads, head_dim, window = 64, 128, 6
+    projection_size = heads * head_dim
+    graph_tokens, projection_tokens = 2 * window, 3 * window
+    dtype = torch.bfloat16
+    layer = model_kda.Glm5NextLinearAttention.__new__(model_kda.Glm5NextLinearAttention)
+    torch.nn.Module.__init__(layer)
+    layer.prefix = "kda"
+    layer.local_num_heads, layer.head_dim, layer.local_projection_size = heads, head_dim, projection_size
+    layer.kda_lower_bound, layer.use_recoverssm, layer.num_spec = -5.0, True, window - 1
+    layer.A_log, layer.dt_bias = torch.zeros(heads), torch.zeros(projection_size)
+    layer._conv_state_dim_first = False
+    layer._merged_conv_weight = torch.zeros(4, 3 * projection_size, dtype=dtype)
+    conv_state = torch.zeros(4, window + 2, 3 * projection_size, dtype=dtype)
+    page_elements = heads * head_dim**2
+    checkpoint = torch.ones(4, page_elements + 32, dtype=dtype)[:, :page_elements].view(4, heads, head_dim, head_dim)
+    assert not checkpoint.is_contiguous()
+    layer.kv_cache = (conv_state, checkpoint)
+    record_shape = (2, heads, window, head_dim)
+    records = SimpleNamespace(
+        correction=torch.zeros(record_shape),
+        key_gate=torch.zeros(2, heads, window, 2 * head_dim, dtype=dtype),
+        decay_cache=torch.zeros(record_shape, dtype=dtype),
+        normalized_key_cache=torch.zeros(record_shape, dtype=dtype),
+    )
+    layer.recoverssm_records = records
+    layer.o_norm = Mock(weight=torch.ones(head_dim), eps=1e-6)
+
+    starts = torch.tensor([0, window, window], dtype=torch.int32)
+    pages = torch.tensor([[2] * window, [0] * window], dtype=torch.int32)
+    accepted = torch.tensor([2, 1], dtype=torch.int32)
+    conv_out = torch.empty(graph_tokens, 3 * projection_size, dtype=dtype)
+    metadata = object.__new__(model_kda.GDNAttentionMetadata)
+    metadata.num_actual_tokens = graph_tokens
+    metadata.num_spec_decodes, metadata.num_decodes, metadata.num_prefills = 1, 0, 0
+    metadata.non_spec_query_start_loc = metadata.non_spec_state_indices_tensor = None
+    metadata.spec_query_start_loc, metadata.spec_state_indices_tensor = starts, pages
+    metadata.spec_token_indx = metadata.non_spec_token_indx = None
+    metadata.num_accepted_tokens = accepted
+    metadata.spec_decode_metadata = SimpleNamespace(
+        spec_causal_conv1d=SimpleNamespace(
+            query_start_loc=starts, cache_indices=pages, num_accepted_tokens=accepted, output_buffer=conv_out
+        )
+    )
+    context = SimpleNamespace(
+        attn_metadata={layer.prefix: metadata}, cudagraph_runtime_mode=model_kda.CUDAGraphMode.NONE
+    )
+    qkv = torch.full((projection_tokens, 3 * projection_size), 2, dtype=dtype)
+    g1 = torch.ones(1, projection_tokens, heads, head_dim, dtype=dtype)
+    beta = torch.ones(1, projection_tokens, heads, dtype=dtype)
+    gate = torch.ones(projection_tokens, heads, head_dim, dtype=dtype)
+    layer.projection_tp = SimpleNamespace(project=Mock(return_value=(qkv, g1, beta, gate)))
+    events = []
+    monkeypatch.setattr(model_kda, "get_forward_context", lambda: context)
+    monkeypatch.setattr(model_kda, "wait_for_kv_layer_from_connector", lambda prefix: events.append("load"))
+    monkeypatch.setattr(model_kda, "record_attention_compute_start", lambda: events.append("compute"))
+    monkeypatch.setattr(model_kda, "maybe_save_kv_layer_to_connector", lambda *args: events.append("save"))
+    triton_verify = Mock()
+    monkeypatch.setattr(model_kda, "kda_recoverssm_verify", triton_verify)
+
+    def conv(x, weight, history, offsets, indices, *, run_mode, num_accepted_tokens, output_buffer):
+        events.append("conv")
+        assert x.size(0) == graph_tokens and x.data_ptr() == qkv.data_ptr()
+        assert history is conv_state and offsets is starts and indices is pages
+        assert run_mode == 1 and num_accepted_tokens is accepted and output_buffer is conv_out
+        conv_state[2].fill_(3)
+        return conv_out.copy_(x)
+
+    def verify(
+        qkv_input,
+        raw_g,
+        gate_input,
+        raw_beta,
+        a_log,
+        dt_bias,
+        norm_weight,
+        state,
+        offsets,
+        indices,
+        correction,
+        key_gate,
+        decay_cache,
+        normalized_key_cache,
+        *,
+        lower_bound,
+        norm_eps,
+    ):
+        events.append("verify")
+        assert qkv_input is conv_out and state is checkpoint and offsets is starts
+        assert indices.data_ptr() == pages.data_ptr() and indices.stride() == pages[:, 0].stride()
+        assert raw_g.data_ptr() == g1.data_ptr() and gate_input.data_ptr() == gate.data_ptr()
+        assert raw_beta.data_ptr() == beta.data_ptr() and gate_input.size(0) == graph_tokens
+        assert correction is records.correction and key_gate is records.key_gate
+        assert decay_cache is records.decay_cache and normalized_key_cache is records.normalized_key_cache
+        gated = torch.zeros_like(gate_input)
+        gated[:window].fill_(5)
+        return gated
+
+    def output_projection(x):
+        events.append("output")
+        assert x.shape == (projection_tokens, projection_size)
+        assert torch.all(x[:window] == 5) and not torch.any(x[window:])
+        return x[:, :4], None
+
+    monkeypatch.setattr(model_kda, "causal_conv1d", conv)
+    layer._fla_post_conv_verify_op = verify
+    layer.o_proj = output_projection
+    hidden = torch.ones(graph_tokens, 4, dtype=dtype)
+    output = layer._forward(hidden, None)
+    assert output is not None and output.shape == hidden.shape
+    assert events == ["load", "compute", "conv", "verify", "save", "output"]
+    assert torch.all(checkpoint == 1) and torch.all(conv_state[2] == 3) and not torch.any(conv_state[0])
+    layer.o_norm.assert_not_called()
+    triton_verify.assert_not_called()
 
 
 @pytest.mark.parametrize(("width", "num_spec"), [(1, 0), (5, 0), (3, 3)])
