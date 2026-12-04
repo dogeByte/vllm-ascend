@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
+import inspect
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -9,7 +10,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
+from vllm.config import CUDAGraphMode, ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide, get_pcp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
@@ -17,6 +18,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -43,9 +45,12 @@ from vllm_ascend.models.glm5next.ops.kda import KDA_MAX_RECURRENT_TOKENS, chunk_
 from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+from vllm_ascend.utils import is_internal_npu_format
 
 if TYPE_CHECKING:
     from vllm_ascend.ops.kda_recoverssm_records import AscendKDARecords
+
+_FLA_POST_CONV_VERIFY_SHAPE = (64, 128, 6)  # Local heads, head dimension, Verify window.
 
 
 def prepare_glm_pcp_config(vllm_config):
@@ -349,6 +354,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     num_heads: int
     conv_size: int
     _merged_conv_weight: torch.Tensor | None
+    _verify_conv_weight: torch.Tensor | None = None
+    _fla_post_conv_verify_op = None
 
     def get_state_dtype(
         self,
@@ -526,6 +533,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         )
 
         compilation_config = get_current_vllm_config().compilation_config
+        use_fla_verify = (
+            self.use_recoverssm
+            and get_ascend_config().kda_verify_backend == "fla"
+            and self.pcp_size == 1
+            and vllm_config.lora_config is None
+        )
+        graph_mode = compilation_config.cudagraph_mode
+        self._use_fla_verify = use_fla_verify and self.projection_tp is None and not graph_mode.has_full_cudagraphs()
+        self._use_fla_post_conv_verify = (
+            use_fla_verify
+            and graph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and (self.local_num_heads, self.head_dim, self.num_spec + 1) == _FLA_POST_CONV_VERIFY_SHAPE
+        )
         if prefix in compilation_config.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
@@ -563,6 +583,91 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         else:
             self._merged_conv_weight.copy_(merged)
 
+        if getattr(self, "_use_fla_post_conv_verify", False) and act_dtype == torch.bfloat16:
+            try:
+                from fla_npu.ops.ascendc import npu_glm_kda_verify_post_conv
+            except ImportError as exc:
+                raise RuntimeError(
+                    "FULL_DECODE_ONLY with kda_verify_backend='fla' requires npu_glm_kda_verify_post_conv"
+                ) from exc
+            self._fla_post_conv_verify_op = npu_glm_kda_verify_post_conv
+
+        if getattr(self, "_use_fla_verify", False):
+            projections = (self.in_proj_qkvbfg_a, self.f_b_proj, self.g_b_proj, self.o_proj)
+            if not all(
+                isinstance(layer.quant_method, UnquantizedLinearMethod)
+                and getattr(layer, "custom_op", None) is None
+                and getattr(layer, "out_dtype", None) is None
+                and not getattr(layer, "precast_fp32_weight", False)
+                and layer.bias is None
+                and layer.weight.dtype == torch.bfloat16
+                and layer.weight.is_contiguous()
+                and not is_internal_npu_format(layer.weight)
+                for layer in projections
+            ):
+                self._verify_conv_weight = None
+                return
+            if not self.o_proj.input_is_parallel or self.o_proj.tp_size != self.tp_size:
+                self._verify_conv_weight = None
+                return
+            try:
+                from fla_npu.ops.ascendc import npu_glm_kda_recover_ssm
+            except ImportError as exc:
+                raise RuntimeError(
+                    "kda_verify_backend='fla' requires npu_glm_kda_recover_ssm "
+                    "with device support for GLM RecoverSSM V2"
+                ) from exc
+            if "normalized_key_cache" not in inspect.signature(npu_glm_kda_recover_ssm).parameters:
+                raise RuntimeError("kda_verify_backend='fla' requires the FLA GLM RecoverSSM V2 record caches")
+            self._fla_verify_op = npu_glm_kda_recover_ssm
+            # Match the BF16 convolution taps used by the model before promotion to the FLA ABI.
+            taps = merged.T.contiguous().unsqueeze(1).float()
+            if self._verify_conv_weight is None:
+                self._verify_conv_weight = taps
+            else:
+                self._verify_conv_weight.copy_(taps)
+
+    def _fla_verify(self, hidden: torch.Tensor, metadata, out: torch.Tensor | None) -> torch.Tensor:
+        records = self.recoverssm_records
+        assert records is not None
+        conv, state = self.kv_cache
+        if not self._conv_state_dim_first:
+            conv = conv.transpose(-1, -2)
+        conv_meta = metadata.spec_decode_metadata.spec_causal_conv1d
+        wait_for_kv_layer_from_connector(self.prefix)
+        record_attention_compute_start()
+        result = self._fla_verify_op(
+            hidden,
+            self.in_proj_qkvbfg_a.weight,
+            self.f_b_proj.weight,
+            self.g_b_proj.weight,
+            self._verify_conv_weight,
+            self.A_log.view(-1),
+            self.dt_bias,
+            self.o_norm.weight,
+            self.o_proj.weight,
+            conv,
+            state,
+            records.correction,
+            records.key_gate,
+            conv_meta.query_start_loc,
+            conv_meta.cache_indices,
+            conv_num_accepted=conv_meta.num_accepted_tokens,
+            lower_bound=self.kda_lower_bound,
+            norm_eps=self.o_norm.eps,
+            decay_cache=records.decay_cache,
+            normalized_key_cache=records.normalized_key_cache,
+            store_raw_gate=False,
+            out=out,
+        )
+        maybe_save_kv_layer_to_connector(self.prefix, [])
+        if self.o_proj.reduce_results and self.tp_size > 1:
+            result = get_tp_group().all_reduce(result)
+            if out is not None:
+                out.copy_(result)
+                return out
+        return result
+
     def _dt_bias_weight_loader(self, param, loaded_weight):
         shard_size = param.shape[0]
         default_weight_loader(param, loaded_weight.narrow(0, self.tp_rank * shard_size, shard_size))
@@ -594,6 +699,20 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     def _forward(self, hidden_states: torch.Tensor, output_buffer: torch.Tensor | None) -> torch.Tensor | None:
         attn_metadata_raw = get_forward_context().attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
+        if (
+            self._verify_conv_weight is not None
+            and attn_metadata is not None
+            and attn_metadata.num_spec_decodes > 0
+            and attn_metadata.num_decodes == 0
+            and attn_metadata.num_prefills == 0
+            and attn_metadata.num_actual_tokens == hidden_states.size(0)
+            and self.kv_cache[0].dtype == torch.bfloat16
+            and self.kv_cache[1].dtype in (torch.bfloat16, torch.float32)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+        ):
+            result = self._fla_verify(hidden_states, attn_metadata, output_buffer)
+            return result if output_buffer is None else None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
         gather_pcp_tokens = pcp_context is not None and (
             self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill
@@ -649,13 +768,14 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 device=hidden_states.device,
             )
         # Keep the layer's dispatch outside piecewise graph compilation.
-        self._forward_core(
+        gated_output = self._forward_core(
             qkv_proj_states=qkv,
             g1=g1,
             beta=beta,
             core_attn_out=core_attn_out,
+            output_gate=g2,
         )
-        core_attn_out = self.o_norm(core_attn_out, g2)
+        core_attn_out = self.o_norm(core_attn_out, g2) if gated_output is None else gated_output
         core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
         use_pcp_reduce_scatter = False
         if gather_pcp_tokens:
@@ -695,7 +815,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         g1: torch.Tensor,
         beta: torch.Tensor,
         core_attn_out: torch.Tensor,
-    ) -> None:
+        output_gate: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         forward_context = get_forward_context()
         attn_metadata_raw = forward_context.attn_metadata
 
@@ -832,6 +953,41 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             if self.use_recoverssm:
                 records = self.recoverssm_records
                 assert records is not None
+                if (
+                    self._fla_post_conv_verify_op is not None
+                    and output_gate is not None
+                    and attn_metadata_narrowed.num_decodes == attn_metadata_narrowed.num_prefills == 0
+                    and qkv_spec.dtype == g1_spec.dtype == beta_spec.dtype == output_gate.dtype == torch.bfloat16
+                    and recurrent_state.dtype in (torch.bfloat16, torch.float32)
+                    and spec_state_indices_tensor.size(0) <= records.correction.size(0)
+                ):
+                    # Use the same path in eager warmup and actual graph capture.
+                    tokens = qkv_spec.size(0)
+                    gated = self._fla_post_conv_verify_op(
+                        qkv_spec,
+                        g1_spec[0],
+                        output_gate[:tokens],
+                        beta_spec[0],
+                        self.A_log.reshape(-1),
+                        self.dt_bias,
+                        self.o_norm.weight,
+                        recurrent_state,
+                        spec_query_start_loc,
+                        spec_state_indices_tensor[:, 0],
+                        records.correction,
+                        records.key_gate,
+                        records.decay_cache,
+                        records.normalized_key_cache,
+                        lower_bound=lower_bound,
+                        norm_eps=self.o_norm.eps,
+                    )
+                    maybe_save_kv_layer_to_connector(self.prefix, [])
+                    if tokens == core_attn_out.size(1):
+                        return gated.unsqueeze(0)
+                    # Projection TP may reserve extra rows for another DP rank.
+                    core_attn_out[:, tokens:].zero_()
+                    core_attn_out[0, :tokens].copy_(gated)
+                    return core_attn_out
                 # One paged checkpoint per request; verification only records
                 # compact updates. MRV2 commits after rejection sampling.
                 spec_output = kda_recoverssm_verify(
