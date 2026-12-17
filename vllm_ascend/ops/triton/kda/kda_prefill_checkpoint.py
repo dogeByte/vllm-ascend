@@ -7,20 +7,22 @@ from itertools import accumulate
 
 import numpy as np
 import torch
+import torch_npu
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.device.device_config import is_310p, is_950
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
-from vllm_ascend.ops.triton.kda.c32_input_pack import pack_c32_inputs_torch
 
 KDA_CHECKPOINT_MAX_TOKENS = 131072
 
 
 @dataclass(frozen=True)
-class C32CheckpointPlan:
+class KDACheckpointPlan:
     prefix_cu: tuple[int, ...]
     suffix_cu: tuple[int, ...]
+    prefix_cu_seqlens: torch.Tensor
+    suffix_cu_seqlens: torch.Tensor
     token_order: torch.Tensor
     prefix_rows: torch.Tensor
     suffix_rows: torch.Tensor
@@ -71,9 +73,15 @@ def build_plan(checkpoint, prefill_starts, device):
         cache_write_rows = None
     else:
         checkpoint_slots = checkpoint_slots.index_select(0, cache_write_rows)
-    return C32CheckpointPlan(
-        prefix_cu=tuple(accumulate(prefix_lengths, initial=0)),
-        suffix_cu=tuple(accumulate(suffix_lengths, initial=0)),
+    prefix_cu = tuple(accumulate(prefix_lengths, initial=0))
+    suffix_cu = tuple(accumulate(suffix_lengths, initial=0))
+    return KDACheckpointPlan(
+        prefix_cu=prefix_cu,
+        suffix_cu=suffix_cu,
+        # FlashInfer requires INT64 tensors on the same NPU as Q/K/V.
+        # Prepare these once in metadata, shared by all KDA layers.
+        prefix_cu_seqlens=device_index(prefix_cu),
+        suffix_cu_seqlens=device_index(suffix_cu),
         token_order=permutation,
         prefix_rows=permutation[: prefixes.size],
         suffix_rows=permutation[prefixes.size :],
@@ -106,8 +114,18 @@ def continue_from_checkpoints(prefix_state, state_pool, plan):
     return rounded_state.to(prefix_state.dtype)
 
 
+def _as_nd(tensor):
+    return torch_npu.npu_format_cast(tensor.contiguous(), 2)
+
+
+def _pack_flashinfer_inputs(q, k, v, raw_gate, raw_beta, row_indices):
+    q, k, v, raw_gate, raw_beta = (tensor.index_select(1, row_indices) for tensor in (q, k, v, raw_gate, raw_beta))
+    # Keep raw gates: flash_kda fuses Q/K L2 norm, beta sigmoid and safe-gate.
+    return tuple(_as_nd(tensor) for tensor in (q, k, v, raw_gate.float(), raw_beta.float()))
+
+
 def checkpoint_chunk_kda(
-    c32,
+    flash_kda,
     q,
     k,
     v,
@@ -127,12 +145,12 @@ def checkpoint_chunk_kda(
         has_initial = has_initial[chunk.keep_meta]
     assert plan.prefix_cu[-1] + plan.suffix_cu[-1] == q.shape[1]
     assert len(plan.prefix_cu) == state_indices.numel() + 1
-    prefix_inputs = pack_c32_inputs_torch(q, k, v, gate, beta, plan.prefix_rows)
-    tail_inputs = pack_c32_inputs_torch(q, k, v, gate, beta, plan.suffix_rows)
+    prefix_inputs = _pack_flashinfer_inputs(q, k, v, gate, beta, plan.prefix_rows)
+    tail_inputs = _pack_flashinfer_inputs(q, k, v, gate, beta, plan.suffix_rows)
     state = gather_initial_states(pool, state_indices, has_initial).float().contiguous()
-    prefix_out, prefix_state = c32(prefix_inputs, state, plan.prefix_cu, a_log, dt_bias, lower_bound)
+    prefix_out, prefix_state = flash_kda(prefix_inputs, state, plan.prefix_cu_seqlens, a_log, dt_bias, lower_bound)
     tail_initial = continue_from_checkpoints(prefix_state, pool, plan)
-    tail_out, tail_state = c32(tail_inputs, tail_initial, plan.suffix_cu, a_log, dt_bias, lower_bound)
+    tail_out, tail_state = flash_kda(tail_inputs, tail_initial, plan.suffix_cu_seqlens, a_log, dt_bias, lower_bound)
     if not plan.all_requests_split:
         prefix_state.index_copy_(0, plan.suffix_requests, tail_state)
         tail_state = prefix_state
@@ -142,38 +160,31 @@ def checkpoint_chunk_kda(
     return output
 
 
-def load_stateful_c32():
-    """Load the optional stateful C32 backend in the NPU worker."""
+def load_flashinfer_kda():
+    """Load the optional model-owned FlashInfer KDA backend in the worker."""
     if is_310p() or is_950():
         return None
     try:
-        import fla_npu_experimental
+        import flashinfer
     except ModuleNotFoundError as exc:
-        if exc.name != "fla_npu_experimental":
+        if exc.name != "flashinfer":
             raise
         return None
-    return getattr(fla_npu_experimental, "flash_kda_fwd_c32", None)
+    return getattr(getattr(flashinfer, "glm", None), "flash_kda", None)
 
 
-def _call_c32(c32, inputs, initial, cu, a_log, dt_bias, lower_bound):
-    output, final_state, *_ = c32(
+def _call_flashinfer_kda(flash_kda, inputs, initial, cu, a_log, dt_bias, lower_bound):
+    return flash_kda(
         *inputs,
-        inputs[0].shape[-1] ** -0.5,
-        layout="BSND",
-        initial_state=initial,
+        _as_nd(a_log.reshape(-1).float()),
+        _as_nd(dt_bias.reshape(-1).float()),
+        initial_state=_as_nd(initial.float()),
         output_final_state=True,
+        # The model's recurrent cache is VK; the FlashInfer default is KV.
         state_v_first=True,
         cu_seqlens=cu,
-        chunk_indices=None,
-        A_log=a_log.reshape(-1).contiguous(),
-        dt_bias=dt_bias.contiguous(),
-        safe_gate=True,
         lower_bound=lower_bound,
-        use_qk_l2norm_in_kernel=True,
-        use_gate_in_kernel=True,
-        use_beta_sigmoid_in_kernel=True,
     )
-    return output, final_state
 
 
 def chunk_kda_with_checkpoint(
@@ -192,12 +203,12 @@ def chunk_kda_with_checkpoint(
     *,
     checkpoint_plan,
 ):
-    """Run both C32 segments and export the aligned checkpoint."""
-    c32_prefill = load_stateful_c32()
-    if c32_prefill is None:
-        raise RuntimeError("GLM KDA prefill checkpoints require the stateful C32 backend")
+    """Run both FlashInfer KDA segments and export the aligned checkpoint."""
+    flash_kda = load_flashinfer_kda()
+    if flash_kda is None:
+        raise RuntimeError("GLM KDA prefill checkpoints require flashinfer.glm.flash_kda from FlashInfer-Ascend")
     return checkpoint_chunk_kda(
-        partial(_call_c32, c32_prefill),
+        partial(_call_flashinfer_kda, flash_kda),
         q,
         k,
         v,

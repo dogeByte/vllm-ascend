@@ -103,7 +103,7 @@ class Glm5NextPCPMetadataMixin:
                     query_lens=checkpoint.query_lens[first:],
                 )
             chunk = metadata.non_spec_prefill_metadata.chunk
-            metadata.c32_checkpoint_plan = build_plan(
+            metadata.kda_checkpoint_plan = build_plan(
                 checkpoint, chunk.cu_seqlens_host, metadata.prefill_state_indices.device
             )
         return metadata
@@ -647,17 +647,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
         from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
             KDA_CHECKPOINT_MAX_TOKENS,
-            load_stateful_c32,
+            load_flashinfer_kda,
         )
 
-        # Keep the existing backend's input and capacity contract while
+        # Keep FlashInfer KDA's input and capacity contract while
         # allowing either metadata builder and other deployment layouts.
         if (
             self.local_num_heads not in (4, 8)
             or self.head_dim != 128
             or self.model_config.dtype != torch.bfloat16
             or self.scheduler_config.max_num_batched_tokens > KDA_CHECKPOINT_MAX_TOKENS
-            or load_stateful_c32() is None
+            or load_flashinfer_kda() is None
         ):
             return None
 
@@ -911,7 +911,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
 
-        checkpoint_plan = getattr(attn_metadata_narrowed, "c32_checkpoint_plan", None)
+        checkpoint_plan = getattr(attn_metadata_narrowed, "kda_checkpoint_plan", None)
         if checkpoint_plan is not None:
             from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import save_conv_checkpoint
 
