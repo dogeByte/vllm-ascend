@@ -21,8 +21,13 @@ from vllm_ascend.ops.triton.kda.kda import rms_norm_gated
 class AscendFusedRMSNormGated(FusedRMSNormGated):
     """Use Ascend's fused kernel at the upstream FLA CustomOp boundary."""
 
-    def forward_oot(self, x, g, residual=None, prenorm=False, residual_in_fp32=False, out=None):
-        """Write gated RMSNorm into out, including optional zero token padding."""
+    @property
+    def supports_token_indices(self) -> bool:
+        """Only the Ascend implementation can select token rows during normalization."""
+        return self._forward_method == self.forward_oot
+
+    def forward_oot(self, x, g, residual=None, prenorm=False, residual_in_fp32=False, out=None, **kwargs):
+        """Write gated RMSNorm with optional token_indices or zero padding in out."""
         return rms_norm_gated(
             x,
             g,
@@ -34,4 +39,5 @@ class AscendFusedRMSNormGated(FusedRMSNormGated):
             prenorm=prenorm,
             residual_in_fp32=residual_in_fp32,
             out=out,
+            **kwargs,
         )
