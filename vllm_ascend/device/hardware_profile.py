@@ -162,6 +162,8 @@ class HardwareCapability(Enum):
     KIMI_DECODE_FUSED_OPS = auto()
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
+    # Fuse GLM KDA gated RMSNorm with PCP token reordering on A3.
+    KDA_RMS_NORM_TOKEN_REORDER = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -346,6 +348,9 @@ class HardwareProfile:
     # Independent, additive contracts queried with ``supports``.
     capabilities: frozenset[HardwareCapability]
 
+    # Supported token-group sizes for FP16/BF16 AIV projection collectives; enabled only on A3.
+    aiv_matmul_group_sizes: tuple[int, ...] = ()
+
     # Operator availability alone does not determine which model route to use.
     flash_attn_npu_3_models: frozenset[FlashAttentionNpu3Model] = frozenset()
 
@@ -433,6 +438,7 @@ _A3_CAPABILITIES = _STANDARD_CAPABILITIES | {
     HardwareCapability.ENGRAM_LOCAL_HOST_VMM,
     HardwareCapability.KDA_INT8_QUANT_OVERLAP,
     HardwareCapability.KDA_CHUNKED_VERIFY,
+    HardwareCapability.KDA_RMS_NORM_TOKEN_REORDER,
     HardwareCapability.NATIVE_INT8_SPARSE,
     HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
     HardwareCapability.ENGRAM_ROTATED_GATE,
@@ -479,6 +485,7 @@ _HARDWARE_PROFILES: Mapping[AscendDeviceType, HardwareProfile] = MappingProxyTyp
         ),
         AscendDeviceType.A3: HardwareProfile(
             _device_type=AscendDeviceType.A3,
+            aiv_matmul_group_sizes=(2, 4, 8),
             flash_attn_npu_3_models=frozenset(
                 {FlashAttentionNpu3Model.MINIMAX, FlashAttentionNpu3Model.QWEN, FlashAttentionNpu3Model.QWEN3}
             ),
