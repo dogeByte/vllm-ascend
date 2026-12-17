@@ -37,11 +37,14 @@ import functools
 import inspect
 
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.kv_cache_interface import is_mamba_prefill_checkpoint_valid
 from vllm.v1.request import Request
 
 from vllm_ascend.utils import vllm_version_is
 
-if not vllm_version_is("0.34.0"):
+if vllm_version_is("0.34.0"):
+    from vllm.v1.kv_cache_interface import get_mamba_prefill_checkpoint_position
+else:
     from vllm.v1.kv_cache_interface import get_reusable_prefix_length
 
 from vllm_ascend.patch.platform.patch_kv_cache_coordinator import (
@@ -61,6 +64,41 @@ _EXPECTED_PARAMETERS = (
 )
 
 _original_mamba_block_aligned_split = Scheduler._mamba_block_aligned_split
+
+
+def _checkpoint_position(scheduler: Scheduler, end: int, alignment: int) -> int:
+    if vllm_version_is("0.34.0"):
+        drop = scheduler.use_eagle_block_drop and not _skips_eagle_block_drop(scheduler.vllm_config.kv_transfer_config)
+        return get_mamba_prefill_checkpoint_position(
+            end, alignment, drop_eagle_block=drop, num_hash_lookahead_tokens=scheduler.num_hash_lookahead_tokens
+        )
+    return get_reusable_prefix_length(end, scheduler.num_hash_lookahead_tokens, alignment_tokens=alignment)
+
+
+def _can_checkpoint_tail(scheduler: Scheduler, request: Request, start: int, end: int, boundary: int) -> bool:
+    """Skip a split only if the worker can export the same reusable page."""
+    prefill_end = max(request.num_prompt_tokens, request.num_tokens - 1)
+    if not scheduler.mamba_has_prefill_checkpoint_blocks or end < prefill_end:
+        return False
+
+    alignment = scheduler.kv_cache_manager.coordinator._cache_hit_alignment_tokens
+    block_args = {}
+    if vllm_version_is("0.34.0"):
+        # v0.34 keys the checkpoint on the actual chunk end and needs a
+        # free column in the Mamba block table.
+        position = _checkpoint_position(scheduler, end, alignment)
+        block_args["mamba_block_size"] = scheduler.cache_config.mamba_block_size or scheduler.block_size
+    else:
+        # The detached page is selected from the reusable prompt prefix.
+        position = _checkpoint_position(scheduler, request.num_prompt_tokens, alignment)
+    return position == boundary and is_mamba_prefill_checkpoint_valid(
+        query_start=start,
+        query_end=end,
+        checkpoint_position=position,
+        hash_block_size=scheduler.hash_block_size,
+        checkpoint_alignment=scheduler.mamba_prefill_checkpoint_alignment,
+        **block_args,
+    )
 
 
 @functools.wraps(_original_mamba_block_aligned_split)
@@ -123,63 +161,30 @@ def _mamba_block_aligned_split(
     # early-return path below must observe it too (it previously ran under
     # a temporary bit clear from the outer producer wrapper).
     if _get_sparse_index_kpool(self.vllm_config.model_config) is not None:
+        check_shared_prefix = False
         if num_computed_tokens < max(
             request.num_prompt_tokens,
             request.num_tokens - 1,
         ):
             block_size = self.block_size
-            if vllm_version_is("0.34.0"):
+            if vllm_version_is("0.34.0") and not self.mamba_has_prefill_checkpoint_blocks:
                 last_cache_position = request.num_tokens - request.num_tokens % block_size
                 if self.use_eagle and not _skips_eagle_block_drop(kv_transfer_config):
                     last_cache_position = max(last_cache_position - block_size, 0)
             else:
-                last_cache_position = get_reusable_prefix_length(
-                    request.num_tokens, self.num_hash_lookahead_tokens, alignment_tokens=block_size
-                )
+                last_cache_position = _checkpoint_position(self, request.num_tokens, block_size)
             scheduled_end = num_computed_tokens + num_new_tokens
-            if (
-                vllm_version_is("0.34.0") and self.mamba_has_prefill_checkpoint_blocks
-                and getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
-                and not request.has_encoder_inputs
-                and request.num_tokens == request.num_prompt_tokens
-                and scheduled_end < request.num_prompt_tokens
-            ):
-                # If an ordinary text prefill fits in a fresh batch, reserve
-                # its internal checkpoint and finish it together on that step.
-                # Requests longer than the batch capacity keep chunked prefill.
-                spec = self.vllm_config.speculative_config
-                draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
-                full_step = min(self.max_num_scheduled_tokens, self.scheduler_config.max_num_batched_tokens - draft_slots)
-                if 0 < request.num_prompt_tokens - num_computed_tokens <= full_step:
-                    return 0
             if scheduled_end < last_cache_position:
                 chunked_tokens = num_new_tokens // block_size * block_size
                 if chunked_tokens > 0:
                     num_new_tokens = chunked_tokens
             elif num_computed_tokens < last_cache_position < scheduled_end:
-                internal_checkpoint = False
-                if (
-                    vllm_version_is("0.34.0") and self.mamba_has_prefill_checkpoint_blocks
-                    and getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
-                    and scheduled_end >= request.num_prompt_tokens
-                ):
-                    from vllm.model_executor.layers.mamba.checkpoint import (
-                        compute_mamba_prefill_checkpoints,
-                    )
-
-                    checkpoint_offsets, _ = compute_mamba_prefill_checkpoints(
-                        [scheduled_end],
-                        [num_new_tokens],
-                        hash_block_size=self.hash_block_size,
-                        mamba_block_size=block_size,
-                        checkpoint_alignment=self.mamba_prefill_checkpoint_alignment,
-                        drop_eagle_block=False,
-                        cache_hit_alignment_tokens=self.kv_cache_manager.coordinator._cache_hit_alignment_tokens,
-                        num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
-                    )
-                    internal_checkpoint = checkpoint_offsets[0] == last_cache_position - num_computed_tokens
-                if not internal_checkpoint:
+                if not _can_checkpoint_tail(self, request, num_computed_tokens, scheduled_end, last_cache_position):
                     num_new_tokens = last_cache_position - num_computed_tokens
+                else:
+                    # Preserve the upstream stop for siblings sharing a
+                    # prefix inside this otherwise fusible step.
+                    check_shared_prefix = num_computed_tokens < request.shared_prefix_boundary < scheduled_end
 
             # AscendStore looks up complete, verified prompt pages for a
             # sparse-index hybrid. The speculative scheduler can stop one
@@ -190,7 +195,8 @@ def _mamba_block_aligned_split(
                 replay_boundary = max(request.num_prompt_tokens - 1, 0) // block_size * block_size
                 if num_computed_tokens < replay_boundary < num_computed_tokens + num_new_tokens:
                     num_new_tokens = replay_boundary - num_computed_tokens
-        return num_new_tokens
+        if not check_shared_prefix:
+            return num_new_tokens
 
     if not vllm_version_is("0.34.0") or not _skips_eagle_block_drop(kv_transfer_config):
         return _original_mamba_block_aligned_split(

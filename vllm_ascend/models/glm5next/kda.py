@@ -43,7 +43,7 @@ from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.utils import get_mamba_cache_mode
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
@@ -73,6 +73,41 @@ def prepare_glm_pcp_config(vllm_config):
 
 
 class Glm5NextPCPMetadataMixin:
+    _checkpoint_includes_decodes = False
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        vllm_config = prepare_glm_pcp_config(vllm_config)
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+        if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0):
+            # Match the v0.34 coordinator. Only consumers can need the
+            # EAGLE backoff. Newer workers receive the scheduler's slots.
+            if not getattr(vllm_config.kv_transfer_config, "is_kv_consumer", False):
+                self.checkpoint_builder.drop_eagle_block = False
+
+    def build(self, *args, **kwargs):
+        metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
+        checkpoint = getattr(metadata, "checkpoint", None)
+        if checkpoint is not None and metadata.num_prefills:
+            from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import build_plan
+
+            # RecoverSSM includes ordinary decodes in its non-spec rows.
+            # Use the same prefill-only layout as the GDN host builder.
+            if self._checkpoint_includes_decodes and metadata.num_decodes:
+                first = metadata.num_decodes
+                checkpoint = metadata.checkpoint = replace(
+                    checkpoint,
+                    checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
+                    state_indices=checkpoint.state_indices[first:],
+                    offsets=checkpoint.offsets[first:],
+                    query_lens=checkpoint.query_lens[first:],
+                )
+            chunk = metadata.non_spec_prefill_metadata.chunk
+            metadata.c32_checkpoint_plan = build_plan(
+                checkpoint, chunk.cu_seqlens_host, metadata.prefill_state_indices.device
+            )
+        return metadata
+
     def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
         self._pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
@@ -348,6 +383,7 @@ def _fused_qkv_conv1d(
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
     defer_hybrid_cache_alignment = True
+    _ascend_internal_checkpoint_enabled = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
     # Ascend RecoverSSM only implements the Triton commit path; the upstream
@@ -409,6 +445,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     ) -> None:
         # KDA projections remain BF16 because fp8 checkpoints omit their scales.
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
+        self.kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        self.scheduler_config = vllm_config.scheduler_config
         saved_quant_config = vllm_config.quant_config
         try:
             vllm_config.quant_config = None
@@ -602,32 +640,56 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         shard_size = param.shape[2]
         default_weight_loader(param, loaded_weight.narrow(2, self.tp_rank * shard_size, shard_size))
 
-    def get_kv_cache_spec(self, vllm_config):
-        spec = super().get_kv_cache_spec(vllm_config)
-        transfer = vllm_config.kv_transfer_config
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        """KDA can end a segment at any reusable token boundary."""
+        if not self.cache_config.enable_prefix_caching or get_mamba_cache_mode(self.cache_config) != "align":
+            return None
+
+        from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
+            KDA_CHECKPOINT_MAX_TOKENS,
+            load_stateful_c32,
+        )
+
+        # Keep the existing backend's input and capacity contract while
+        # allowing either metadata builder and other deployment layouts.
         if (
-            vllm_version_is("0.34.0")
-            and transfer is not None
-            and transfer.kv_role == "kv_producer"
-            and transfer.kv_connector == "MooncakeConnectorV2"
-            and vllm_config.cache_config.enable_prefix_caching
-            and spec.mamba_cache_mode == "align"
-            and self.use_recoverssm
-            and self.pcp_size in (8, 16)
-            and self.local_num_heads in (4, 8)
-            and self.head_dim == 128
-            and vllm_config.model_config.dtype == torch.bfloat16
+            self.local_num_heads not in (4, 8)
+            or self.head_dim != 128
+            or self.model_config.dtype != torch.bfloat16
+            or self.scheduler_config.max_num_batched_tokens > KDA_CHECKPOINT_MAX_TOKENS
+            or load_stateful_c32() is None
         ):
-            from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
-                KDA_CHECKPOINT_MAX_TOKENS,
-                load_stateful_c32,
+            return None
+
+        if self.kv_transfer_config is not None:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+                get_layerwise_offload_config,
             )
 
-            if (
-                vllm_config.scheduler_config.max_num_batched_tokens <= KDA_CHECKPOINT_MAX_TOKENS
-                and load_stateful_c32() is not None
-            ):
-                return replace(spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=1)
+            # Shared layerwise buffers cannot retain an extra checkpoint page.
+            if get_layerwise_offload_config(self.kv_transfer_config) is not None:
+                return None
+
+        # A checkpoint must contain a complete causal-convolution window.
+        # Normally even one hash block is large enough.
+        window = self.conv_size - 1
+        unit = getattr(self.cache_config, "prefix_match_unit", None) or getattr(
+            self.cache_config, "hash_block_size", None
+        )
+        if unit is not None and unit < window:
+            return 1 << (window - 1).bit_length()
+        return 1
+
+    # v0.34 queries this name and stores the reservation on the spec.
+    # Newer vLLM collects the alignment from all layers in the cache manager.
+    get_prefill_checkpoint_alignment = get_cache_checkpoint_alignment
+
+    def get_kv_cache_spec(self, vllm_config):
+        spec = super().get_kv_cache_spec(vllm_config)
+        if hasattr(spec, "num_prefill_checkpoint_blocks"):
+            alignment = self.get_cache_checkpoint_alignment()
+            if alignment is not None:
+                return replace(spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=alignment)
         return spec
 
     def get_attn_backend(self):
@@ -854,8 +916,11 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import save_conv_checkpoint
 
             save_conv_checkpoint(
-                attn_metadata_narrowed.checkpoint, qkv_ns, conv_state,
-                attn_metadata_narrowed.non_spec_query_start_loc, self.conv_size - 1,
+                attn_metadata_narrowed.checkpoint,
+                qkv_ns[attn_metadata_narrowed.num_decode_tokens :],
+                conv_state,
+                attn_metadata_narrowed.prefill_query_start_loc,
+                self.conv_size - 1,
             )
 
         # --- causal conv1d: non-spec path (prefill or plain decode) ---

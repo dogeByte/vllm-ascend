@@ -14,7 +14,6 @@ from vllm_ascend.device.device_config import is_310p, is_950
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 from vllm_ascend.ops.triton.kda.c32_input_pack import pack_c32_inputs_torch
 
-
 KDA_CHECKPOINT_MAX_TOKENS = 131072
 
 
@@ -31,16 +30,16 @@ class C32CheckpointPlan:
     all_requests_split: bool
 
 
-def build_plan(checkpoint, prefill_starts, num_decodes, device):
+def build_plan(checkpoint, prefill_starts, device):
     if checkpoint is None:
         return None
     lengths = [right - left for left, right in zip(prefill_starts, prefill_starts[1:])]
     assert checkpoint.offsets is not None and checkpoint.query_lens is not None
-    assert checkpoint.query_lens[num_decodes:] == lengths
+    assert checkpoint.query_lens == lengths
 
     prefix_lengths, suffix_lengths, suffix_requests, checkpoint_rows = [], [], [], []
     prefix_spans, suffix_spans = [], []
-    for row, (start, length, offset) in enumerate(zip(prefill_starts, lengths, checkpoint.offsets[num_decodes:])):
+    for row, (start, length, offset) in enumerate(zip(prefill_starts, lengths, checkpoint.offsets)):
         if length == 0:
             assert offset == 0
             continue
@@ -48,9 +47,9 @@ def build_plan(checkpoint, prefill_starts, num_decodes, device):
         assert 0 < prefix_len <= length
         prefix_spans.append(np.arange(start, start + prefix_len, dtype=np.int32))
         if offset:
-            assert 3 <= offset < length
+            assert offset < length
             suffix_requests.append(len(prefix_lengths))
-            checkpoint_rows.append(row + num_decodes)
+            checkpoint_rows.append(row)
             suffix_lengths.append(length - offset)
             suffix_spans.append(np.arange(start + offset, start + length, dtype=np.int32))
         prefix_lengths.append(prefix_len)
@@ -76,8 +75,8 @@ def build_plan(checkpoint, prefill_starts, num_decodes, device):
         prefix_cu=tuple(accumulate(prefix_lengths, initial=0)),
         suffix_cu=tuple(accumulate(suffix_lengths, initial=0)),
         token_order=permutation,
-        prefix_rows=permutation[:prefixes.size],
-        suffix_rows=permutation[prefixes.size:],
+        prefix_rows=permutation[: prefixes.size],
+        suffix_rows=permutation[prefixes.size :],
         checkpoint_slots=checkpoint_slots,
         cache_write_rows=cache_write_rows,
         suffix_requests=device_index(suffix_requests),
@@ -89,7 +88,10 @@ def save_conv_checkpoint(checkpoint, raw_qkv, conv_state, starts, width):
     # The core convolution may reuse its input storage. Save the raw projected
     # values first, through the same export contract as upstream vLLM.
     MambaPrefillCheckpointExporter(state_len=width).export(
-        checkpoint, raw_qkv=raw_qkv, conv_state=conv_state.transpose(-1, -2), cu_seqlens=starts,
+        checkpoint,
+        raw_qkv=raw_qkv,
+        conv_state=conv_state.transpose(-1, -2),
+        cu_seqlens=starts,
     )
 
 
@@ -105,8 +107,20 @@ def continue_from_checkpoints(prefix_state, state_pool, plan):
 
 
 def checkpoint_chunk_kda(
-    c32, q, k, v, gate, beta, pool, state_indices, has_initial, chunk,
-    plan, a_log, dt_bias, lower_bound,
+    c32,
+    q,
+    k,
+    v,
+    gate,
+    beta,
+    pool,
+    state_indices,
+    has_initial,
+    chunk,
+    plan,
+    a_log,
+    dt_bias,
+    lower_bound,
 ):
     if chunk.keep_meta is not None:
         state_indices = state_indices[chunk.keep_meta]
