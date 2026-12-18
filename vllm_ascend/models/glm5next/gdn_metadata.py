@@ -2,16 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBackend, AscendGDNHostMetadataBuilder
-from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin
+from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin, prepare_glm_pcp_config
 
 
 class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
+        vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        # With detached checkpoint pages the reservation lives on the
-        # manager, so the spec alone cannot select the GDN checkpoint path.
-        if getattr(self.checkpoint_builder, "checkpoint_alignment", None) is not None:
-            self._ascend_gdn_checkpoints = True
+        self._ascend_gdn_checkpoints = self.checkpoint_alignment is not None
+        self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
+
+    def build(self, *args, **kwargs):
+        return self._attach_kda_metadata(super().build(*args, **kwargs))
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):

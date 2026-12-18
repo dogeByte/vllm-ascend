@@ -43,7 +43,6 @@ from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
-from vllm_ascend.utils import get_mamba_cache_mode
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
@@ -73,27 +72,15 @@ def prepare_glm_pcp_config(vllm_config):
 
 
 class Glm5NextPCPMetadataMixin:
-    _checkpoint_includes_decodes = False
-
-    def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
-        vllm_config = prepare_glm_pcp_config(vllm_config)
-        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
-        self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
-        if getattr(kv_cache_spec, "num_prefill_checkpoint_blocks", 0):
-            # Match the v0.34 coordinator. Only consumers can need the
-            # EAGLE backoff. Newer workers receive the scheduler's slots.
-            if not getattr(vllm_config.kv_transfer_config, "is_kv_consumer", False):
-                self.checkpoint_builder.drop_eagle_block = False
-
-    def build(self, *args, **kwargs):
-        metadata = self._attach_pcp_permutation(super().build(*args, **kwargs))
-        checkpoint = getattr(metadata, "checkpoint", None)
+    def _attach_kda_metadata(self, metadata, *, checkpoint_includes_decodes: bool = False):
+        metadata = self._attach_pcp_permutation(metadata)
+        checkpoint = metadata.checkpoint
         if checkpoint is not None and metadata.num_prefills:
             from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import build_plan
 
             # RecoverSSM includes ordinary decodes in its non-spec rows.
             # Use the same prefill-only layout as the GDN host builder.
-            if self._checkpoint_includes_decodes and metadata.num_decodes:
+            if checkpoint_includes_decodes and metadata.num_decodes:
                 first = metadata.num_decodes
                 checkpoint = metadata.checkpoint = replace(
                     checkpoint,
@@ -386,9 +373,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     _ascend_internal_checkpoint_enabled = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
-    # Ascend RecoverSSM only implements the Triton commit path; the upstream
-    # metadata builder reads this attribute when creating the commit context.
-    recoverssm_backend = "triton"
 
     tp_size: int
     head_dim: int
@@ -642,7 +626,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         """KDA can end a segment at any reusable token boundary."""
-        if not self.cache_config.enable_prefix_caching or get_mamba_cache_mode(self.cache_config) != "align":
+        if not self.cache_config.enable_prefix_caching:
             return None
 
         from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
@@ -673,24 +657,10 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # A checkpoint must contain a complete causal-convolution window.
         # Normally even one hash block is large enough.
         window = self.conv_size - 1
-        unit = getattr(self.cache_config, "prefix_match_unit", None) or getattr(
-            self.cache_config, "hash_block_size", None
-        )
+        unit = self.cache_config.prefix_match_unit or self.cache_config.hash_block_size
         if unit is not None and unit < window:
             return 1 << (window - 1).bit_length()
         return 1
-
-    # v0.34 queries this name and stores the reservation on the spec.
-    # Newer vLLM collects the alignment from all layers in the cache manager.
-    get_prefill_checkpoint_alignment = get_cache_checkpoint_alignment
-
-    def get_kv_cache_spec(self, vllm_config):
-        spec = super().get_kv_cache_spec(vllm_config)
-        if hasattr(spec, "num_prefill_checkpoint_blocks"):
-            alignment = self.get_cache_checkpoint_alignment()
-            if alignment is not None:
-                return replace(spec, num_prefill_checkpoint_blocks=1, prefill_checkpoint_alignment=alignment)
-        return spec
 
     def get_attn_backend(self):
         from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
