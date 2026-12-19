@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Save an aligned KDA checkpoint inside an Ascend prefill step."""
+"""Export aligned KDA checkpoints in a single Ascend prefill pass."""
 
 from dataclasses import dataclass
-from functools import partial
-from itertools import accumulate
+from functools import cache
+from inspect import signature
 
-import numpy as np
 import torch
 import torch_npu
 from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
@@ -14,81 +13,51 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm_ascend.device.device_config import is_310p, is_950
 from vllm_ascend.models.glm5next.ops.state_ops import gather_initial_states, scatter_states
 
+KDA_CHECKPOINT_ALIGNMENT = 32
 KDA_CHECKPOINT_MAX_TOKENS = 131072
 
 
 @dataclass(frozen=True)
 class KDACheckpointPlan:
-    prefix_cu: tuple[int, ...]
-    suffix_cu: tuple[int, ...]
-    prefix_cu_seqlens: torch.Tensor
-    suffix_cu_seqlens: torch.Tensor
-    token_order: torch.Tensor
-    prefix_rows: torch.Tensor
-    suffix_rows: torch.Tensor
+    cu_seqlens: torch.Tensor
+    checkpoint_offsets: torch.Tensor
+    checkpoint_rows: torch.Tensor | None
     checkpoint_slots: torch.Tensor
-    cache_write_rows: torch.Tensor | None
-    suffix_requests: torch.Tensor
-    all_requests_split: bool
 
 
-def build_plan(checkpoint, prefill_starts, device):
-    if checkpoint is None:
+def build_plan(checkpoint, chunk) -> KDACheckpointPlan | None:
+    """Prepare per-sequence FlashInfer inputs and cache destinations once for all layers."""
+    cu = chunk.cu_seqlens_host
+    lengths = [right - left for left, right in zip(cu, cu[1:])]
+    assert checkpoint.offsets is not None and checkpoint.query_lens == lengths
+    for offset, length in zip(checkpoint.offsets, lengths, strict=True):
+        if not 0 <= offset <= length or offset % KDA_CHECKPOINT_ALIGNMENT:
+            raise ValueError(f"Invalid FlashInfer KDA checkpoint offset {offset} for query length {length}")
+
+    # Both the convolution and recurrent exports must skip unallocated cache slots.
+    slots = checkpoint.state_indices
+    offsets = checkpoint.checkpoint_offsets
+    offsets.masked_fill_(slots <= 0, 0)
+
+    # Match the nonempty sequences used to gather initial states.
+    if chunk.keep_meta is not None:
+        cu = chunk.cu_seqlens_kern
+        offsets = offsets[chunk.keep_meta]
+        slots = slots[chunk.keep_meta]
+
+    # FlashInfer leaves rows with offset zero unwritten. Only scatter saved rows.
+    rows = (offsets > 0).nonzero(as_tuple=True)[0]
+    if rows.numel() == 0:
         return None
-    lengths = [right - left for left, right in zip(prefill_starts, prefill_starts[1:])]
-    assert checkpoint.offsets is not None and checkpoint.query_lens is not None
-    assert checkpoint.query_lens == lengths
-
-    prefix_lengths, suffix_lengths, suffix_requests, checkpoint_rows = [], [], [], []
-    prefix_spans, suffix_spans = [], []
-    for row, (start, length, offset) in enumerate(zip(prefill_starts, lengths, checkpoint.offsets)):
-        if length == 0:
-            assert offset == 0
-            continue
-        prefix_len = offset or length
-        assert 0 < prefix_len <= length
-        prefix_spans.append(np.arange(start, start + prefix_len, dtype=np.int32))
-        if offset:
-            assert offset < length
-            suffix_requests.append(len(prefix_lengths))
-            checkpoint_rows.append(row)
-            suffix_lengths.append(length - offset)
-            suffix_spans.append(np.arange(start + offset, start + length, dtype=np.int32))
-        prefix_lengths.append(prefix_len)
-    if not suffix_lengths:
-        return None
-
-    def device_index(values):
-        return async_tensor_h2d(values, dtype=torch.int64, device=device)
-
-    # Keep one permutation and two non-overlapping views for both packing calls.
-    prefixes = np.concatenate(prefix_spans)
-    suffixes = np.concatenate(suffix_spans)
-    permutation = device_index(np.concatenate((prefixes, suffixes)))
-    checkpoint_slots = checkpoint.state_indices.index_select(0, device_index(checkpoint_rows))
-    # Compact null cache slots during metadata build, once for all KDA layers
-    # using this plan. A tail still needs its state even if it has no cache slot.
-    cache_write_rows = (checkpoint_slots > 0).nonzero(as_tuple=True)[0]
-    if cache_write_rows.numel() == checkpoint_slots.numel():
-        cache_write_rows = None
+    if rows.numel() == slots.numel():
+        rows = None
     else:
-        checkpoint_slots = checkpoint_slots.index_select(0, cache_write_rows)
-    prefix_cu = tuple(accumulate(prefix_lengths, initial=0))
-    suffix_cu = tuple(accumulate(suffix_lengths, initial=0))
+        slots = slots.index_select(0, rows)
     return KDACheckpointPlan(
-        prefix_cu=prefix_cu,
-        suffix_cu=suffix_cu,
-        # FlashInfer requires INT64 tensors on the same NPU as Q/K/V.
-        # Prepare these once in metadata, shared by all KDA layers.
-        prefix_cu_seqlens=device_index(prefix_cu),
-        suffix_cu_seqlens=device_index(suffix_cu),
-        token_order=permutation,
-        prefix_rows=permutation[: prefixes.size],
-        suffix_rows=permutation[prefixes.size :],
-        checkpoint_slots=checkpoint_slots,
-        cache_write_rows=cache_write_rows,
-        suffix_requests=device_index(suffix_requests),
-        all_requests_split=len(prefix_lengths) == len(suffix_lengths),
+        cu_seqlens=async_tensor_h2d(cu, dtype=torch.int64, device=offsets.device),
+        checkpoint_offsets=offsets.to(torch.int64),
+        checkpoint_rows=rows,
+        checkpoint_slots=slots,
     )
 
 
@@ -103,63 +72,11 @@ def save_conv_checkpoint(checkpoint, raw_qkv, conv_state, starts, width):
     )
 
 
-def continue_from_checkpoints(prefix_state, state_pool, plan):
-    # Round through the cache dtype as in two separate scheduler steps.
-    rounded_state = prefix_state.index_select(0, plan.suffix_requests).to(state_pool.dtype)
-    if plan.checkpoint_slots.numel():
-        cache_state = rounded_state
-        if plan.cache_write_rows is not None:
-            cache_state = rounded_state.index_select(0, plan.cache_write_rows)
-        scatter_states(state_pool, cache_state, plan.checkpoint_slots)
-    return rounded_state.to(prefix_state.dtype)
-
-
 def _as_nd(tensor):
     return torch_npu.npu_format_cast(tensor.contiguous(), 2)
 
 
-def _pack_flashinfer_inputs(q, k, v, raw_gate, raw_beta, row_indices):
-    q, k, v, raw_gate, raw_beta = (tensor.index_select(1, row_indices) for tensor in (q, k, v, raw_gate, raw_beta))
-    # Keep raw gates: flash_kda fuses Q/K L2 norm, beta sigmoid and safe-gate.
-    return tuple(_as_nd(tensor) for tensor in (q, k, v, raw_gate.float(), raw_beta.float()))
-
-
-def checkpoint_chunk_kda(
-    flash_kda,
-    q,
-    k,
-    v,
-    gate,
-    beta,
-    pool,
-    state_indices,
-    has_initial,
-    chunk,
-    plan,
-    a_log,
-    dt_bias,
-    lower_bound,
-):
-    if chunk.keep_meta is not None:
-        state_indices = state_indices[chunk.keep_meta]
-        has_initial = has_initial[chunk.keep_meta]
-    assert plan.prefix_cu[-1] + plan.suffix_cu[-1] == q.shape[1]
-    assert len(plan.prefix_cu) == state_indices.numel() + 1
-    prefix_inputs = _pack_flashinfer_inputs(q, k, v, gate, beta, plan.prefix_rows)
-    tail_inputs = _pack_flashinfer_inputs(q, k, v, gate, beta, plan.suffix_rows)
-    state = gather_initial_states(pool, state_indices, has_initial).float().contiguous()
-    prefix_out, prefix_state = flash_kda(prefix_inputs, state, plan.prefix_cu_seqlens, a_log, dt_bias, lower_bound)
-    tail_initial = continue_from_checkpoints(prefix_state, pool, plan)
-    tail_out, tail_state = flash_kda(tail_inputs, tail_initial, plan.suffix_cu_seqlens, a_log, dt_bias, lower_bound)
-    if not plan.all_requests_split:
-        prefix_state.index_copy_(0, plan.suffix_requests, tail_state)
-        tail_state = prefix_state
-    scatter_states(pool, tail_state.to(pool.dtype), state_indices)
-    output = q.new_empty(q.shape)
-    output.index_copy_(1, plan.token_order, torch.cat((prefix_out, tail_out), dim=1))
-    return output
-
-
+@cache
 def load_flashinfer_kda():
     """Load the optional model-owned FlashInfer KDA backend in the worker."""
     if is_310p() or is_950():
@@ -170,21 +87,17 @@ def load_flashinfer_kda():
         if exc.name != "flashinfer":
             raise
         return None
-    return getattr(getattr(flashinfer, "glm", None), "flash_kda", None)
-
-
-def _call_flashinfer_kda(flash_kda, inputs, initial, cu, a_log, dt_bias, lower_bound):
-    return flash_kda(
-        *inputs,
-        _as_nd(a_log.reshape(-1).float()),
-        _as_nd(dt_bias.reshape(-1).float()),
-        initial_state=_as_nd(initial.float()),
-        output_final_state=True,
-        # The model's recurrent cache is VK; the FlashInfer default is KV.
-        state_v_first=True,
-        cu_seqlens=cu,
-        lower_bound=lower_bound,
-    )
+    flash_kda = getattr(getattr(flashinfer, "glm", None), "flash_kda", None)
+    if flash_kda is None:
+        return None
+    # Older packages expose flash_kda without in-kernel checkpoint export.
+    try:
+        parameters = signature(flash_kda).parameters
+    except (TypeError, ValueError):
+        return None
+    if "checkpoint_offsets" not in parameters or "checkpoint_output" not in parameters:
+        return None
+    return flash_kda
 
 
 def chunk_kda_with_checkpoint(
@@ -201,25 +114,38 @@ def chunk_kda_with_checkpoint(
     dt_bias,
     lower_bound,
     *,
-    checkpoint_plan,
+    checkpoint_plan: KDACheckpointPlan,
 ):
-    """Run both FlashInfer KDA segments and export the aligned checkpoint."""
+    """Export a checkpoint and the final state without splitting the prefill."""
     flash_kda = load_flashinfer_kda()
     if flash_kda is None:
-        raise RuntimeError("GLM KDA prefill checkpoints require flashinfer.glm.flash_kda from FlashInfer-Ascend")
-    return checkpoint_chunk_kda(
-        partial(_call_flashinfer_kda, flash_kda),
-        q,
-        k,
-        v,
-        raw_gate,
-        raw_beta,
-        state,
-        state_indices,
-        has_initial_state,
-        metadata,
-        checkpoint_plan,
-        a_log,
-        dt_bias,
-        lower_bound,
+        raise RuntimeError("GLM KDA checkpoints require flashinfer.glm.flash_kda with checkpoint export support")
+
+    if metadata.keep_meta is not None:
+        state_indices = state_indices[metadata.keep_meta]
+        has_initial_state = has_initial_state[metadata.keep_meta]
+    initial = _as_nd(gather_initial_states(state, state_indices, has_initial_state).float())
+    checkpoint_output = _as_nd(torch.empty_like(initial))
+    # FlashInfer fuses Q/K normalization, beta sigmoid and safe-gate activation.
+    output, final_state = flash_kda(
+        _as_nd(q),
+        _as_nd(k),
+        _as_nd(v),
+        _as_nd(raw_gate.float()),
+        _as_nd(raw_beta.float()),
+        _as_nd(a_log.reshape(-1).float()),
+        _as_nd(dt_bias.reshape(-1).float()),
+        initial_state=initial,
+        cu_seqlens=checkpoint_plan.cu_seqlens,
+        checkpoint_offsets=checkpoint_plan.checkpoint_offsets,
+        checkpoint_output=checkpoint_output,
+        # Both exported states use the recurrent cache's VK layout.
+        state_v_first=True,
+        output_final_state=True,
+        lower_bound=lower_bound,
     )
+    if checkpoint_plan.checkpoint_rows is not None:
+        checkpoint_output = checkpoint_output.index_select(0, checkpoint_plan.checkpoint_rows)
+    scatter_states(state, checkpoint_output.to(state.dtype), checkpoint_plan.checkpoint_slots)
+    scatter_states(state, final_state.to(state.dtype), state_indices)
+    return output

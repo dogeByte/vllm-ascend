@@ -89,10 +89,7 @@ class Glm5NextPCPMetadataMixin:
                     offsets=checkpoint.offsets[first:],
                     query_lens=checkpoint.query_lens[first:],
                 )
-            chunk = metadata.non_spec_prefill_metadata.chunk
-            metadata.kda_checkpoint_plan = build_plan(
-                checkpoint, chunk.cu_seqlens_host, metadata.prefill_state_indices.device
-            )
+            metadata.kda_checkpoint_plan = build_plan(checkpoint, metadata.non_spec_prefill_metadata.chunk)
         return metadata
 
     def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
@@ -625,11 +622,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         default_weight_loader(param, loaded_weight.narrow(2, self.tp_rank * shard_size, shard_size))
 
     def get_cache_checkpoint_alignment(self) -> int | None:
-        """KDA can end a segment at any reusable token boundary."""
+        """Advertise the query-relative checkpoint alignment required by FlashInfer KDA."""
         if not self.cache_config.enable_prefix_caching:
             return None
 
         from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
+            KDA_CHECKPOINT_ALIGNMENT,
             KDA_CHECKPOINT_MAX_TOKENS,
             load_flashinfer_kda,
         )
@@ -654,13 +652,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             if get_layerwise_offload_config(self.kv_transfer_config) is not None:
                 return None
 
-        # A checkpoint must contain a complete causal-convolution window.
-        # Normally even one hash block is large enough.
+        # The first eligible chunk boundary must cover the entire convolution window.
         window = self.conv_size - 1
-        unit = self.cache_config.prefix_match_unit or self.cache_config.hash_block_size
-        if unit is not None and unit < window:
-            return 1 << (window - 1).bit_length()
-        return 1
+        return max(KDA_CHECKPOINT_ALIGNMENT, 1 << (window - 1).bit_length())
 
     def get_attn_backend(self):
         from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
