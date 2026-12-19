@@ -217,4 +217,4 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         return self.recoverssm_context
 
     def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        return self._attach_kda_metadata(super().build(*args, **kwargs), checkpoint_includes_decodes=True)

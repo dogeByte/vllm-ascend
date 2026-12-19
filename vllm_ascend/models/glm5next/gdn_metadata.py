@@ -9,10 +9,11 @@ class Glm5NextGDNHostMetadataBuilder(Glm5NextPCPMetadataMixin, AscendGDNHostMeta
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         vllm_config = prepare_glm_pcp_config(vllm_config)
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        self._ascend_gdn_checkpoints = self.checkpoint_alignment is not None
         self._init_pcp_permutation(vllm_config, device, self.decode_cudagraph_max_bs)
 
     def build(self, *args, **kwargs):
-        return self._attach_pcp_permutation(super().build(*args, **kwargs))
+        return self._attach_kda_metadata(super().build(*args, **kwargs))
 
 
 class Glm5NextGDNHostMetadataBackend(AscendGDNHostMetadataBackend):

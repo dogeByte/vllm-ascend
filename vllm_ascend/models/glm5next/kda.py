@@ -3,6 +3,7 @@
 """GLM-5.3-Flash KDA layer with a fused convolution and a bounded safe gate."""
 
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -71,6 +72,26 @@ def prepare_glm_pcp_config(vllm_config):
 
 
 class Glm5NextPCPMetadataMixin:
+    def _attach_kda_metadata(self, metadata, *, checkpoint_includes_decodes: bool = False):
+        metadata = self._attach_pcp_permutation(metadata)
+        checkpoint = metadata.checkpoint
+        if checkpoint is not None and metadata.num_prefills:
+            from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import build_plan
+
+            # RecoverSSM includes ordinary decodes in its non-spec rows.
+            # Use the same prefill-only layout as the GDN host builder.
+            if checkpoint_includes_decodes and metadata.num_decodes:
+                first = metadata.num_decodes
+                checkpoint = metadata.checkpoint = replace(
+                    checkpoint,
+                    checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
+                    state_indices=checkpoint.state_indices[first:],
+                    offsets=checkpoint.offsets[first:],
+                    query_lens=checkpoint.query_lens[first:],
+                )
+            metadata.kda_checkpoint_plan = build_plan(checkpoint, metadata.non_spec_prefill_metadata.chunk)
+        return metadata
+
     def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
         self._pcp_size = vllm_config.parallel_config.prefill_context_parallel_size
         self._is_pcp_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
@@ -346,6 +367,7 @@ def _fused_qkv_conv1d(
 class Glm5NextLinearAttention(GatedDeltaNetAttention):
     # The cache planner sizes the physical pages shared by KDA and MLA.
     defer_hybrid_cache_alignment = True
+    _ascend_internal_checkpoint_enabled = True
     use_contiguous_conv_indices = True
     use_shared_conv_output = True
 
@@ -404,6 +426,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     ) -> None:
         # KDA projections remain BF16 because fp8 checkpoints omit their scales.
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
+        self.kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        self.scheduler_config = vllm_config.scheduler_config
         saved_quant_config = vllm_config.quant_config
         try:
             vllm_config.quant_config = None
@@ -597,6 +621,41 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             loaded_weight = loaded_weight.view(1, 1, -1, 1)
         shard_size = param.shape[2]
         default_weight_loader(param, loaded_weight.narrow(2, self.tp_rank * shard_size, shard_size))
+
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        """Advertise the query-relative checkpoint alignment required by FlashInfer KDA."""
+        if not self.cache_config.enable_prefix_caching:
+            return None
+
+        from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
+            KDA_CHECKPOINT_ALIGNMENT,
+            KDA_CHECKPOINT_MAX_TOKENS,
+            load_flashinfer_kda,
+        )
+
+        # Keep FlashInfer KDA's input and capacity contract while
+        # allowing either metadata builder and other deployment layouts.
+        if (
+            self.local_num_heads not in (4, 8)
+            or self.head_dim != 128
+            or self.model_config.dtype != torch.bfloat16
+            or self.scheduler_config.max_num_batched_tokens > KDA_CHECKPOINT_MAX_TOKENS
+            or load_flashinfer_kda() is None
+        ):
+            return None
+
+        if self.kv_transfer_config is not None:
+            from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise.cache_planner import (
+                get_layerwise_offload_config,
+            )
+
+            # Shared layerwise buffers cannot retain an extra checkpoint page.
+            if get_layerwise_offload_config(self.kv_transfer_config) is not None:
+                return None
+
+        # The first eligible chunk boundary must cover the entire convolution window.
+        window = self.conv_size - 1
+        return max(KDA_CHECKPOINT_ALIGNMENT, 1 << (window - 1).bit_length())
 
     def get_attn_backend(self):
         from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
@@ -820,6 +879,18 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
 
+        checkpoint_plan = getattr(attn_metadata_narrowed, "kda_checkpoint_plan", None)
+        if checkpoint_plan is not None:
+            from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import save_conv_checkpoint
+
+            save_conv_checkpoint(
+                attn_metadata_narrowed.checkpoint,
+                qkv_ns[attn_metadata_narrowed.num_decode_tokens :],
+                conv_state,
+                attn_metadata_narrowed.prefill_query_start_loc,
+                self.conv_size - 1,
+            )
+
         # --- causal conv1d: non-spec path (prefill or plain decode) ---
         q_ns = k_ns = v_ns = None
         if attn_metadata_narrowed.num_prefills > 0:
@@ -927,7 +998,12 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                 output_buffer=core_attn_out if direct_output else None,
             )
         if metadata.num_prefills > 0:
-            prefill_output = chunk_kda(
+            prefill = chunk_kda
+            if checkpoint_plan is not None:
+                from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import chunk_kda_with_checkpoint
+
+                prefill = partial(chunk_kda_with_checkpoint, checkpoint_plan=checkpoint_plan)
+            prefill_output = prefill(
                 q_ns[:, decode_tokens:],
                 k_ns[:, decode_tokens:],
                 v_ns[:, decode_tokens:],
