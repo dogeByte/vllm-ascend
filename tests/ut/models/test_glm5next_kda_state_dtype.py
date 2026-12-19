@@ -9,7 +9,7 @@ from vllm.config import CacheConfig
 
 from vllm_ascend.models.glm5next.kda import Glm5NextLinearAttention
 from vllm_ascend.models.glm5next.model import Glm5NextForCausalLM, Glm5NextForConditionalGeneration
-from vllm_ascend.utils import vllm_version_is
+from vllm_ascend.ops.triton.kda import kda_prefill_checkpoint
 
 
 def make_layer_and_config(ssm_dtype, conv_dtype="auto"):
@@ -18,7 +18,6 @@ def make_layer_and_config(ssm_dtype, conv_dtype="auto"):
         mamba_ssm_cache_dtype=ssm_dtype,
         mamba_block_size=512,
         enable_prefix_caching=True,
-        **({"mamba_cache_mode": "align"} if vllm_version_is("0.34.0") else {}),
     )
     config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.bfloat16, hf_text_config=SimpleNamespace(model_type="glm5_next")),
@@ -32,6 +31,7 @@ def make_layer_and_config(ssm_dtype, conv_dtype="auto"):
     layer.use_recoverssm = False
     layer.model_config, layer.cache_config = config.model_config, cache_config
     layer.tp_size, layer.num_heads, layer.head_dim, layer.conv_size, layer.num_spec = 1, 64, 128, 4, 5
+    layer.local_num_heads = layer.num_heads // layer.tp_size
     config.compilation_config = SimpleNamespace(static_forward_context={"layer": layer})
     return layer, config
 
@@ -51,10 +51,7 @@ def test_kda_state_dtype_matches_model_and_cache_spec(ssm_dtype, conv_dtype, exp
     assert layer.get_state_dtype() == want
     assert Glm5NextForCausalLM.get_mamba_state_dtype_from_config(config) == want
     assert Glm5NextForConditionalGeneration.get_mamba_state_dtype_from_config(config) == want
-    if vllm_version_is("0.34.0"):
-        spec = layer.get_kv_cache_spec(config)
-    else:
-        spec = layer.get_kv_cache_config(config).spec
+    spec = layer.get_kv_cache_config(config).spec
     assert spec.dtypes == want
     state_bytes = 64 * 128 * 128 * torch.empty((), dtype=expected).element_size()
     conv_bytes = 3 * 64 * 128 * (3 + 5) * torch.empty((), dtype=expected_conv).element_size()
@@ -67,3 +64,24 @@ def test_kda_rejects_unsupported_recurrent_state_dtype():
         layer.get_state_dtype()
     with pytest.raises(ValueError, match="KDA recurrent state supports only"):
         Glm5NextForCausalLM.get_mamba_state_dtype_from_config(config)
+
+
+@pytest.mark.parametrize(
+    "heads,budget,prefix_caching,available,expected",
+    [
+        (4, 131072, True, True, 32),
+        (8, 24576, True, True, 32),
+        (2, 24576, True, True, None),
+        (4, 131073, True, True, None),
+        (4, 24576, False, True, None),
+        (4, 24576, True, False, None),
+    ],
+)
+def test_kda_checkpoint_alignment(monkeypatch, heads, budget, prefix_caching, available, expected):
+    layer, _ = make_layer_and_config("auto")
+    layer.local_num_heads = heads
+    layer.scheduler_config = SimpleNamespace(max_num_batched_tokens=budget)
+    layer.kv_transfer_config = None
+    layer.cache_config.enable_prefix_caching = prefix_caching
+    monkeypatch.setattr(kda_prefill_checkpoint, "load_flashinfer_kda", lambda: object() if available else None)
+    assert layer.get_cache_checkpoint_alignment() == expected

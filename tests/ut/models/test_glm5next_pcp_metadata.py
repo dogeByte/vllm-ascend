@@ -92,7 +92,7 @@ def test_glm_build_attaches_model_owned_permutation(builder_cls, base_cls):
     builder = _make_permutation_builder(builder_cls)
     context = _make_permutation_context(2, 4)
     common = SimpleNamespace()
-    base_metadata = SimpleNamespace(pcp_context=context)
+    base_metadata = SimpleNamespace(pcp_context=context, checkpoint=None)
     with patch.object(base_cls, "build", return_value=base_metadata) as build:
         metadata = builder.build(0, common)
     build.assert_called_once_with(0, common)

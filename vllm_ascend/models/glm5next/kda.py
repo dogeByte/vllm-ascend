@@ -74,22 +74,15 @@ def prepare_glm_pcp_config(vllm_config):
 class Glm5NextPCPMetadataMixin:
     def _attach_kda_metadata(self, metadata, *, checkpoint_includes_decodes: bool = False):
         metadata = self._attach_pcp_permutation(metadata)
-        checkpoint = metadata.checkpoint
-        if checkpoint is not None and metadata.num_prefills:
+        if metadata.checkpoint is not None and metadata.num_prefills:
             from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import build_plan
 
-            # RecoverSSM includes ordinary decodes in its non-spec rows.
-            # Use the same prefill-only layout as the GDN host builder.
-            if checkpoint_includes_decodes and metadata.num_decodes:
-                first = metadata.num_decodes
-                checkpoint = metadata.checkpoint = replace(
-                    checkpoint,
-                    checkpoint_offsets=checkpoint.checkpoint_offsets[first:],
-                    state_indices=checkpoint.state_indices[first:],
-                    offsets=checkpoint.offsets[first:],
-                    query_lens=checkpoint.query_lens[first:],
-                )
-            metadata.kda_checkpoint_plan = build_plan(checkpoint, metadata.non_spec_prefill_metadata.chunk)
+            # RecoverSSM includes ordinary decodes in its non-spec checkpoint rows.
+            metadata.kda_checkpoint_plan = build_plan(
+                metadata.checkpoint,
+                metadata.non_spec_prefill_metadata.chunk,
+                num_decodes=metadata.num_decodes if checkpoint_includes_decodes else 0,
+            )
         return metadata
 
     def _init_pcp_permutation(self, vllm_config, device, decode_cudagraph_max_bs: int) -> None:
@@ -426,8 +419,6 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     ) -> None:
         # KDA projections remain BF16 because fp8 checkpoints omit their scales.
         self.use_recoverssm = use_glm_recoverssm(vllm_config)
-        self.kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
-        self.scheduler_config = vllm_config.scheduler_config
         saved_quant_config = vllm_config.quant_config
         try:
             vllm_config.quant_config = None
@@ -446,6 +437,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             raise ValueError("GLM AscendC causal-conv requires kernel width=4 for MTP.")
         if not -5 <= config.linear_lower_bound < 0:
             raise ValueError("GLM AscendC KDA requires linear_lower_bound in [-5, 0).")
+        self.kv_transfer_config = getattr(vllm_config, "kv_transfer_config", None)
+        self.scheduler_config = vllm_config.scheduler_config
         self.pcp_group = get_pcp_group()
         self.pcp_size = self.pcp_group.world_size
         self.pcp_rank = self.pcp_group.rank_in_group
@@ -652,9 +645,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             if get_layerwise_offload_config(self.kv_transfer_config) is not None:
                 return None
 
-        # The first eligible chunk boundary must cover the entire convolution window.
-        window = self.conv_size - 1
-        return max(KDA_CHECKPOINT_ALIGNMENT, 1 << (window - 1).bit_length())
+        # A 32-token checkpoint always covers the supported 1-3 history tokens.
+        return KDA_CHECKPOINT_ALIGNMENT
 
     def get_attn_backend(self):
         from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBackend
@@ -880,7 +872,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import save_conv_checkpoint
 
             save_conv_checkpoint(
-                attn_metadata_narrowed.checkpoint,
+                checkpoint_plan.conv_checkpoint,
                 qkv_ns[attn_metadata_narrowed.num_decode_tokens :],
                 conv_state,
                 attn_metadata_narrowed.prefill_query_start_loc,

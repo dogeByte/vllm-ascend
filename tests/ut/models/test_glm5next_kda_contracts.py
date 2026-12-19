@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 
 import vllm_ascend.models.glm5next.ops.kda as kda
 import vllm_ascend.ops.kda as kda_ops
+from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin
+from vllm_ascend.ops.triton.kda import kda_prefill_checkpoint as checkpoint
 
 
 @pytest.mark.parametrize(
@@ -128,3 +132,119 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         torch.testing.assert_close(state[1], saved[1])
     else:
         assert (state[1] == 17).all()
+
+
+def test_only_enable_flash_kda_with_both_checkpoint_arguments(monkeypatch):
+    def legacy_kda(q, k, v, *, output_final_state=False):
+        pass
+
+    def export_kda(q, k, v, *, checkpoint_offsets=None, checkpoint_output=None):
+        pass
+
+    glm = SimpleNamespace(flash_kda=legacy_kda)
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(glm=glm))
+    monkeypatch.setattr(checkpoint, "is_310p", lambda: False)
+    monkeypatch.setattr(checkpoint, "is_950", lambda: False)
+    # Bypass the process-wide cache so a mocked backend never leaks into other tests.
+    load_backend = checkpoint.load_flashinfer_kda.__wrapped__
+    assert load_backend() is None
+    glm.flash_kda = export_kda
+    assert load_backend() is export_kda
+    monkeypatch.setattr(checkpoint, "is_950", lambda: True)
+    assert load_backend() is None
+
+
+@pytest.mark.parametrize("includes_decodes", [False, True], ids=["gdn", "recoverssm"])
+def test_prefill_checkpoint_single_call_and_cache_isolation(monkeypatch, includes_decodes):
+    # RecoverSSM also carries the ordinary decode in its non-spec checkpoint rows.
+    lengths = [33, 0, 17, 65, 35]
+    offsets = [32, 0, 0, 64, 32]
+    slots = [8, 0, 7, 6, -1]
+    if includes_decodes:
+        lengths.insert(0, 1)
+        offsets.insert(0, 0)
+        slots.insert(0, 0)
+    original = MambaPrefillCheckpointMetadata(
+        checkpoint_offsets=torch.tensor(offsets, dtype=torch.int32),
+        state_indices=torch.tensor(slots, dtype=torch.int32),
+        offsets=offsets.copy(),
+        query_lens=lengths.copy(),
+    )
+    chunk = SimpleNamespace(
+        cu_seqlens_host=(0, 33, 33, 50, 115, 150),
+        cu_seqlens_kern=(0, 33, 50, 115, 150),
+        keep_meta=torch.tensor([True, False, True, True, True]),
+    )
+    metadata = SimpleNamespace(
+        checkpoint=original, num_decodes=1, num_prefills=5, non_spec_prefill_metadata=SimpleNamespace(chunk=chunk)
+    )
+    monkeypatch.setattr(checkpoint, "async_tensor_h2d", torch.tensor)
+    Glm5NextPCPMetadataMixin()._attach_kda_metadata(metadata, checkpoint_includes_decodes=includes_decodes)
+    plan = metadata.kda_checkpoint_plan
+    assert metadata.checkpoint is original
+    assert original.checkpoint_offsets.tolist() == original.offsets == offsets
+    assert original.state_indices.tolist() == slots
+    assert original.query_lens == lengths
+    assert plan.conv_checkpoint.checkpoint_offsets.tolist() == [32, 0, 0, 64, 0]
+    assert plan.conv_checkpoint.state_indices.tolist() == [8, 0, 7, 6, -1]
+
+    # Every page has a unique value and padding that must survive both scatters.
+    pool = torch.arange(10, dtype=torch.bfloat16).view(10, 1, 1, 1).expand(10, 1, 2, 3).clone()
+    state = pool[..., :2]
+    expected = pool.clone()
+    x = torch.arange(150, dtype=torch.bfloat16).view(1, 150, 1, 1)
+
+    def flash_kda(q, k, v, g, beta, a_log, dt_bias, **kwargs):
+        assert kwargs["state_v_first"] and kwargs["output_final_state"]
+        assert kwargs["cu_seqlens"].tolist() == [0, 33, 50, 115, 150]
+        assert kwargs["checkpoint_offsets"].tolist() == [32, 0, 64, 0]
+        assert kwargs["cu_seqlens"].dtype == kwargs["checkpoint_offsets"].dtype == torch.int64
+        initial, saved = kwargs["initial_state"], kwargs["checkpoint_output"]
+        assert initial.dtype == saved.dtype == g.dtype == beta.dtype == torch.float32
+        saved.fill_(float("nan"))
+        saved[0] = initial[0] + 6
+        saved[2] = initial[2] + 10
+        return v, initial + 20
+
+    backend = MagicMock(side_effect=flash_kda)
+    monkeypatch.setattr(checkpoint, "load_flashinfer_kda", lambda: backend)
+    monkeypatch.setattr(checkpoint.torch_npu, "npu_format_cast", lambda tensor, fmt: tensor)
+    # The second forward must read the first forward's final states, including
+    # those of the two previously fresh requests. Each forward rewrites its snapshots.
+    for step, values in enumerate(([10, 12, 24, 20, 22, 20], [30, 32, 44, 40, 42, 40])):
+        output = checkpoint.chunk_kda_with_checkpoint(
+            x,
+            x,
+            x,
+            x,
+            x[..., 0],
+            state,
+            torch.tensor([4, 0, 3, 2, 1]),
+            torch.tensor([True, False, step > 0, True, step > 0]),
+            chunk,
+            torch.zeros(1),
+            torch.zeros(1),
+            -5.0,
+            checkpoint_plan=plan,
+        )
+        assert backend.call_count == step + 1
+        assert torch.equal(output, x)
+        for page, value in zip([8, 6, 4, 3, 2, 1], values, strict=True):
+            expected[page, ..., :2] = value
+        assert torch.equal(pool, expected)
+
+
+@pytest.mark.parametrize("offset,slot", [(0, 1), (32, 0), (32, -1)])
+def test_no_checkpoint_without_offset_and_allocated_page(offset, slot):
+    meta = MambaPrefillCheckpointMetadata(torch.tensor([offset]), torch.tensor([slot]), [offset], [33])
+    chunk = SimpleNamespace(cu_seqlens_host=(0, 33), keep_meta=None)
+    assert checkpoint.build_plan(meta, chunk) is None
+    assert meta.checkpoint_offsets.tolist() == [offset]
+
+
+@pytest.mark.parametrize("offset,length", [(-32, 33), (31, 33), (64, 33), (32, 34)])
+def test_reject_invalid_checkpoint_metadata(offset, length):
+    meta = MambaPrefillCheckpointMetadata(torch.tensor([offset]), torch.tensor([1]), [offset], [length])
+    chunk = SimpleNamespace(cu_seqlens_host=(0, 33), keep_meta=None)
+    with pytest.raises(ValueError, match="checkpoint"):
+        checkpoint.build_plan(meta, chunk)

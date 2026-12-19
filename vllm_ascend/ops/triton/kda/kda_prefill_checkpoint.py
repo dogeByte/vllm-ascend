@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Export aligned KDA checkpoints in a single Ascend prefill pass."""
 
 from dataclasses import dataclass
@@ -7,7 +8,7 @@ from inspect import signature
 
 import torch
 import torch_npu
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter, MambaPrefillCheckpointMetadata
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.device.device_config import is_310p, is_950
@@ -19,25 +20,28 @@ KDA_CHECKPOINT_MAX_TOKENS = 131072
 
 @dataclass(frozen=True)
 class KDACheckpointPlan:
+    conv_checkpoint: MambaPrefillCheckpointMetadata
     cu_seqlens: torch.Tensor
     checkpoint_offsets: torch.Tensor
     checkpoint_rows: torch.Tensor | None
     checkpoint_slots: torch.Tensor
 
 
-def build_plan(checkpoint, chunk) -> KDACheckpointPlan | None:
+def build_plan(checkpoint: MambaPrefillCheckpointMetadata, chunk, *, num_decodes: int = 0) -> KDACheckpointPlan | None:
     """Prepare per-sequence FlashInfer inputs and cache destinations once for all layers."""
     cu = chunk.cu_seqlens_host
     lengths = [right - left for left, right in zip(cu, cu[1:])]
-    assert checkpoint.offsets is not None and checkpoint.query_lens == lengths
-    for offset, length in zip(checkpoint.offsets, lengths, strict=True):
+    if checkpoint.offsets is None or checkpoint.query_lens is None or checkpoint.query_lens[num_decodes:] != lengths:
+        raise ValueError("KDA checkpoint rows must match the prefill query lengths")
+    for offset, length in zip(checkpoint.offsets[num_decodes:], lengths, strict=True):
         if not 0 <= offset <= length or offset % KDA_CHECKPOINT_ALIGNMENT:
             raise ValueError(f"Invalid FlashInfer KDA checkpoint offset {offset} for query length {length}")
 
-    # Both the convolution and recurrent exports must skip unallocated cache slots.
-    slots = checkpoint.state_indices
-    offsets = checkpoint.checkpoint_offsets
-    offsets.masked_fill_(slots <= 0, 0)
+    # The convolution exporter needs all prefill rows, including empty ones.
+    # Mask unallocated pages for both exports without changing the shared metadata.
+    slots = checkpoint.state_indices[num_decodes:]
+    offsets = checkpoint.checkpoint_offsets[num_decodes:].masked_fill(slots <= 0, 0)
+    conv_checkpoint = MambaPrefillCheckpointMetadata(checkpoint_offsets=offsets, state_indices=slots)
 
     # Match the nonempty sequences used to gather initial states.
     if chunk.keep_meta is not None:
@@ -54,6 +58,7 @@ def build_plan(checkpoint, chunk) -> KDACheckpointPlan | None:
     else:
         slots = slots.index_select(0, rows)
     return KDACheckpointPlan(
+        conv_checkpoint=conv_checkpoint,
         cu_seqlens=async_tensor_h2d(cu, dtype=torch.int64, device=offsets.device),
         checkpoint_offsets=offsets.to(torch.int64),
         checkpoint_rows=rows,

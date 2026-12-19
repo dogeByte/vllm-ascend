@@ -128,6 +128,7 @@ configuration rather than the runner input or sampling interface.
 | [kda/fused_recurrent_kda.py](kda/fused_recurrent_kda.py) | KDA computation |
 | [kda/gate.py](kda/gate.py) | KDA computation |
 | [kda/kda.py](kda/kda.py) | KDA computation |
+| [kda/kda_prefill_checkpoint.py](kda/kda_prefill_checkpoint.py) | GLM KDA prefill checkpoint export. [Operator documentation](docs/kda_prefill_checkpoint.md) |
 | [kda/l2norm.py](kda/l2norm.py) | KDA computation |
 | [kda/output_writeback.py](kda/output_writeback.py) | KDA computation |
 | [kimi_pixel_norm.py](kimi_pixel_norm.py) | Kimi image pixel lookup normalization; see [operator documentation](docs/kimi_pixel_norm.md). |
