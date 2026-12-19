@@ -166,6 +166,8 @@ class HardwareCapability(Enum):
     KIMI_DECODE_FUSED_OPS = auto()
     # GLM RecoverSSM can use the Triton chunked verification path.
     KDA_CHUNKED_VERIFY = auto()
+    # FlashInfer provides a native AscendC prefill kernel for GLM KDA.
+    FLASHINFER_KDA_PREFILL = auto()
     # Native sparse indexer ABI with INT8 Q/K, FP16 scales and FP32 scores.
     NATIVE_INT8_SPARSE = auto()
     # Reserve host CPUs for interrupt handling when constructing worker CPU pools.
@@ -411,6 +413,7 @@ _STANDARD_CAPABILITIES = frozenset(
         HardwareCapability.BGMV_SGMV_META_REGISTRATION,
         HardwareCapability.FLA_GDN_PREFILL,
         HardwareCapability.FLA_GDN_RECURRENT_FUSION,
+        HardwareCapability.FLASHINFER_KDA_PREFILL,
         HardwareCapability.FUSED_ROTARY_MUL_INTERLEAVE,
         HardwareCapability.FUSED_SWIGLU_TUNING_ARGS,
         HardwareCapability.GRAPH_MM_REDUCE_SCATTER_FUSION,

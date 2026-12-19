@@ -145,6 +145,8 @@ class GDNChunkedPrefillMetadata:
     head_sharded_pcp: bool = False
     # A5 chunk32 uses the compacted kernel sequence IDs; shared across layers.
     chunk_indices_chunk32_host: tuple[int, ...] | None = None
+    # Materialized once per packed batch, only when GLM uses FlashInfer.
+    flash_kda_cu_seqlens: torch.Tensor | None = None
 
 
 @dataclass
