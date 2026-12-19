@@ -1,0 +1,11 @@
+pr: 10
+entries:
+  - category: feature
+    text: >-
+      GLM-5.3-Flash can now use FlashInfer for chunk KDA prefill on A2 and A3.
+      Install a matching FlashInfer Ascend wheel with the GLM KDA operator to
+      enable automatic selection for batches with 4 or 8 local KDA heads and
+      up to 131072 prefill tokens outside graph capture.
+      Keep FLA-NPU installed for decoding and other prefill batches.
+    model: GLM-5.3-Flash
+    hardware: [A2, A3]
