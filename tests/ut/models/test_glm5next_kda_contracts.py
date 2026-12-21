@@ -11,7 +11,12 @@ from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMe
 
 import vllm_ascend.models.glm5next.ops.kda as kda
 import vllm_ascend.ops.kda as kda_ops
-from vllm_ascend.models.glm5next.kda import Glm5NextPCPMetadataMixin
+from vllm_ascend.attention.gdn_attn_builder import AscendGDNHostMetadataBuilder
+from vllm_ascend.models.glm5next.gdn_metadata import Glm5NextGDNHostMetadataBuilder
+from vllm_ascend.models.glm5next.recoverssm_metadata import (
+    AscendKDARecoverSSMMetadataBuilder,
+    Glm5NextRecoverSSMMetadataBuilder,
+)
 from vllm_ascend.ops.triton.kda import kda_prefill_checkpoint as checkpoint
 
 
@@ -154,8 +159,14 @@ def test_only_enable_flash_kda_with_both_checkpoint_arguments(monkeypatch):
     assert load_backend() is None
 
 
-@pytest.mark.parametrize("includes_decodes", [False, True], ids=["gdn", "recoverssm"])
-def test_prefill_checkpoint_single_call_and_cache_isolation(monkeypatch, includes_decodes):
+@pytest.mark.parametrize(
+    "builder_cls,base_cls,includes_decodes",
+    [
+        pytest.param(Glm5NextGDNHostMetadataBuilder, AscendGDNHostMetadataBuilder, False, id="gdn"),
+        pytest.param(Glm5NextRecoverSSMMetadataBuilder, AscendKDARecoverSSMMetadataBuilder, True, id="recoverssm"),
+    ],
+)
+def test_prefill_checkpoint_single_call_and_cache_isolation(monkeypatch, builder_cls, base_cls, includes_decodes):
     # RecoverSSM also carries the ordinary decode in its non-spec checkpoint rows.
     lengths = [33, 0, 17, 65, 35]
     offsets = [32, 0, 0, 64, 32]
@@ -179,7 +190,12 @@ def test_prefill_checkpoint_single_call_and_cache_isolation(monkeypatch, include
         checkpoint=original, num_decodes=1, num_prefills=5, non_spec_prefill_metadata=SimpleNamespace(chunk=chunk)
     )
     monkeypatch.setattr(checkpoint, "async_tensor_h2d", torch.tensor)
-    Glm5NextPCPMetadataMixin()._attach_kda_metadata(metadata, checkpoint_includes_decodes=includes_decodes)
+    builder = builder_cls.__new__(builder_cls)
+    base_build = MagicMock(return_value=metadata)
+    monkeypatch.setattr(base_cls, "build", base_build)
+    common = SimpleNamespace()
+    assert builder.build(0, common) is metadata
+    base_build.assert_called_once_with(0, common)
     plan = metadata.kda_checkpoint_plan
     assert metadata.checkpoint is original
     assert original.checkpoint_offsets.tolist() == original.offsets == offsets

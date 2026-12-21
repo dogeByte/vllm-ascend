@@ -42,6 +42,8 @@ class AscendKDARecoverSSMMetadataBuilder(KimiK3KDAMetadataBuilder):
     """Add Ascend descriptors to the upstream KDA RecoverSSM lifecycle."""
 
     _cudagraph_support = AttentionCGSupport.UNIFORM_BATCH
+    # RecoverSSM includes ordinary decodes in its non-spec checkpoint rows.
+    _checkpoint_includes_decodes = True
 
     def build(
         self,
@@ -216,4 +218,4 @@ class Glm5NextRecoverSSMMetadataBuilder(Glm5NextPCPMetadataMixin, AscendKDARecov
         return self.recoverssm_context
 
     def build(self, *args, **kwargs):
-        return self._attach_kda_metadata(super().build(*args, **kwargs), checkpoint_includes_decodes=True)
+        return self._attach_pcp_permutation(super().build(*args, **kwargs))

@@ -16,6 +16,19 @@ from vllm_ascend.models.glm5next.recoverssm_metadata import (
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
 
+@pytest.mark.parametrize("alignment", [None, 32])
+def test_glm_gdn_uses_negotiated_checkpoint_alignment(monkeypatch, alignment):
+    def init_gdn(self, *args):
+        self.decode_cudagraph_max_bs = 0
+        self.checkpoint_alignment = alignment
+        self._ascend_gdn_checkpoints = False
+
+    monkeypatch.setattr(AscendGDNHostMetadataBuilder, "__init__", init_gdn)
+    parallel = SimpleNamespace(prefill_context_parallel_size=1, pcp_shard_decode_requests=False)
+    builder = Glm5NextGDNHostMetadataBuilder(None, [], SimpleNamespace(parallel_config=parallel), torch.device("cpu"))
+    assert builder._ascend_gdn_checkpoints is (alignment is not None)
+
+
 def _make_permutation_builder(builder_cls=Glm5NextPCPMetadataMixin):
     builder = builder_cls.__new__(builder_cls)
     builder._pcp_size = 2

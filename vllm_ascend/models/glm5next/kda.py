@@ -72,16 +72,22 @@ def prepare_glm_pcp_config(vllm_config):
 
 
 class Glm5NextPCPMetadataMixin:
-    def _attach_kda_metadata(self, metadata, *, checkpoint_includes_decodes: bool = False):
-        metadata = self._attach_pcp_permutation(metadata)
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Older Ascend GDN builders check the block count on the cache spec.
+        # vLLM 0.35 exposes the negotiated alignment on the builder instead.
+        if hasattr(self, "_ascend_gdn_checkpoints") and hasattr(self, "checkpoint_alignment"):
+            self._ascend_gdn_checkpoints = self.checkpoint_alignment is not None
+
+    def build(self, *args, **kwargs):
+        metadata = super().build(*args, **kwargs)  # type: ignore[misc]
         if metadata.checkpoint is not None and metadata.num_prefills:
             from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import build_plan
 
-            # RecoverSSM includes ordinary decodes in its non-spec checkpoint rows.
             metadata.kda_checkpoint_plan = build_plan(
                 metadata.checkpoint,
                 metadata.non_spec_prefill_metadata.chunk,
-                num_decodes=metadata.num_decodes if checkpoint_includes_decodes else 0,
+                num_decodes=metadata.num_decodes if getattr(self, "_checkpoint_includes_decodes", False) else 0,
             )
         return metadata
 
