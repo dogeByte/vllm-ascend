@@ -44,6 +44,36 @@ With native KDA, enabling PCP shards the KDA attention heads and recurrent
 state across the product of tensor parallel size and prefill context parallel
 size. The KDA head count must be divisible by that product.
 
+### FlashInfer KDA prefill on A2 and A3
+
+To use fused chunk KDA, install the matching `flashinfer-ascend-a2` or
+`flashinfer-ascend-a3` wheel with `flashinfer.glm.flash_kda` before starting
+the server. Follow the [AOT build instructions](https://gitcode.com/weixin_43383780/flashinfer-ascend/blob/d026e87d4199a32ad1ed5ae648b002cbf0a45b5c/docs/ascendc_aot.md)
+at revision `d026e87` with `FLASHINFER_AOT_SOCS=a2` or `a3`. The wheel must
+include the native KDA kernel for the target device.
+
+For that revision, add the wheel's `flashinfer_flash_kda` vendor directory
+to `ASCEND_CUSTOM_OPP_PATH` before CANN initializes. For example, from
+outside the source tree, with `wheel` set to the built wheel's path, run
+the following in the shell that will launch vLLM.
+
+```bash
+install_dir=$(mktemp -d "$HOME/flashinfer_kda_XXXXXXXX")
+python -m pip install --no-deps --target "$install_dir" "$wheel"
+vendors=("$install_dir"/flashinfer/data/op_packages/*/packages/vendors/flashinfer_flash_kda)
+if [[ ${#vendors[@]} != 1 || ! -d "${vendors[0]}" ]]; then
+    echo "Expected one FlashInfer KDA vendor directory in $install_dir" >&2
+    exit 1
+fi
+export ASCEND_CUSTOM_OPP_PATH="${vendors[0]}${ASCEND_CUSTOM_OPP_PATH:+:$ASCEND_CUSTOM_OPP_PATH}"
+export PYTHONPATH="$install_dir${PYTHONPATH:+:$PYTHONPATH}"
+```
+
+GLM-5.3-Flash automatically uses FlashInfer outside graph capture when each
+rank has 4 or 8 KDA heads after TP and PCP sharding and the packed prefill
+contains 1 to 131072 tokens. Keep FLA-NPU installed for recurrent decoding
+and for prefill when the Python entry point is missing or the batch is ineligible.
+
 ### INT8 KPool indexer cache on A3
 
 Set `--attention-config.indexer_kv_dtype int8` to quantize the KPool indexer's
