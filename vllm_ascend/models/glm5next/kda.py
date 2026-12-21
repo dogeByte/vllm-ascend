@@ -19,6 +19,7 @@ from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateDtypeCalculator,
@@ -74,8 +75,6 @@ def prepare_glm_pcp_config(vllm_config):
 class Glm5NextPCPMetadataMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        # Older Ascend GDN builders check the block count on the cache spec.
-        # vLLM 0.35 exposes the negotiated alignment on the builder instead.
         if hasattr(self, "_ascend_gdn_checkpoints") and hasattr(self, "checkpoint_alignment"):
             self._ascend_gdn_checkpoints = self.checkpoint_alignment is not None
 
@@ -84,10 +83,9 @@ class Glm5NextPCPMetadataMixin:
         if metadata.checkpoint is not None and metadata.num_prefills:
             from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import build_plan
 
+            num_decodes = metadata.num_decodes if getattr(self, "_checkpoint_includes_decodes", False) else 0
             metadata.kda_checkpoint_plan = build_plan(
-                metadata.checkpoint,
-                metadata.non_spec_prefill_metadata.chunk,
-                num_decodes=metadata.num_decodes if getattr(self, "_checkpoint_includes_decodes", False) else 0,
+                metadata.checkpoint, metadata.non_spec_prefill_metadata.chunk, num_decodes
             )
         return metadata
 
@@ -466,6 +464,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         self.head_dim = config.linear_head_dim
         self.num_heads = config.linear_num_heads
         self.conv_size = config.linear_conv_kernel_dim
+        self._checkpoint_exporter = MambaPrefillCheckpointExporter(state_len=self.conv_size - 1)
         if self.num_heads % self.tp_size:
             raise ValueError(
                 f"GLM KDA head count ({self.num_heads}) must be divisible by the TP x PCP shard count ({self.tp_size})."
@@ -625,7 +624,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
 
     def get_cache_checkpoint_alignment(self) -> int | None:
         """Advertise the query-relative checkpoint alignment required by FlashInfer KDA."""
-        if not self.cache_config.enable_prefix_caching:
+        if not self.cache_config.enable_prefix_caching or self.local_num_heads not in (4, 8):
             return None
 
         from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
@@ -634,15 +633,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             load_flashinfer_kda,
         )
 
-        # Keep FlashInfer KDA's input and capacity contract while
-        # allowing either metadata builder and other deployment layouts.
-        if (
-            self.local_num_heads not in (4, 8)
-            or self.head_dim != 128
-            or self.model_config.dtype != torch.bfloat16
-            or self.scheduler_config.max_num_batched_tokens > KDA_CHECKPOINT_MAX_TOKENS
-            or load_flashinfer_kda() is None
-        ):
+        # FlashInfer sees only scheduled tokens. The batch buffer can include extra padding.
+        max_tokens = self.scheduler_config.max_num_scheduled_tokens or self.scheduler_config.max_num_batched_tokens
+        if max_tokens > KDA_CHECKPOINT_MAX_TOKENS or load_flashinfer_kda() is None:
             return None
 
         if self.kv_transfer_config is not None:
@@ -876,22 +869,19 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             )
             q_spec, k_spec, v_spec = qkv_spec.split(self.local_projection_size, dim=-1)
 
-        checkpoint_plan = getattr(attn_metadata_narrowed, "kda_checkpoint_plan", None)
-        if checkpoint_plan is not None:
-            from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import save_conv_checkpoint
-
-            save_conv_checkpoint(
-                checkpoint_plan.conv_checkpoint,
-                qkv_ns[attn_metadata_narrowed.num_decode_tokens :],
-                conv_state,
-                attn_metadata_narrowed.prefill_query_start_loc,
-                self.conv_size - 1,
-            )
-
         # --- causal conv1d: non-spec path (prefill or plain decode) ---
+        checkpoint_plan = getattr(attn_metadata_narrowed, "kda_checkpoint_plan", None)
         q_ns = k_ns = v_ns = None
         if attn_metadata_narrowed.num_prefills > 0:
             assert qkv_ns is not None
+            if checkpoint_plan is not None:
+                # Save raw prefill projections before convolution reuses the input buffer.
+                self._checkpoint_exporter.export(
+                    checkpoint_plan.conv_checkpoint,
+                    raw_qkv=qkv_ns[attn_metadata_narrowed.num_decode_tokens :],
+                    conv_state=conv_state.transpose(-1, -2),
+                    cu_seqlens=attn_metadata_narrowed.prefill_query_start_loc,
+                )
             conv_meta = attn_metadata_narrowed.non_spec_prefill_metadata.causal_conv1d
             qkv_ns = causal_conv1d(
                 qkv_ns,

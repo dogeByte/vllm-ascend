@@ -4,8 +4,9 @@
 
 - **Function** — [Glm5NextLinearAttention._forward_core](../../../models/glm5next/kda.py)
   can save a reusable prefix while finishing a GLM-5.3-Flash prefill.
-  [The wrapper](../kda/kda_prefill_checkpoint.py) returns attention for every
-  packed token and updates the convolution and recurrent cache pages in place.
+  The layer saves the convolution history before calling the
+  [KDA wrapper](../kda/kda_prefill_checkpoint.py), which returns attention for
+  every packed token and updates the recurrent cache pages in place.
 - **Formula** — For each head, normalize the query and key with
   `x / sqrt(sum(x²) + 1e-6)`. Let `S` be the previous value-by-key state.
   The token update in VK order is
@@ -58,10 +59,13 @@ are required unless a default is shown.
 
 ## Constraints
 
-- Enable prefix caching. The layer advertises 32-token alignment for
-  `H` of 4 or 8, head dimension 128, BF16 activations and
-  `max_num_batched_tokens <= 131072`. Shared layerwise offload buffers
-  cannot hold the extra page. A5, 310P and installations without the
+- Enable prefix caching. The layer enforces head dimension 128 and BF16
+  activations at initialization. FlashInfer supports 4 or 8 local heads
+  and up to 131072 tokens per call. The layer advertises 32-token alignment
+  when the scheduler's token budget fits this limit. It uses
+  `max_num_scheduled_tokens` when set and falls back to `max_num_batched_tokens`
+  so extra buffer padding does not disable checkpoints. Shared layerwise
+  offload buffers cannot hold the extra page. A5, 310P and installations without the
   checkpoint API keep the existing prefill path. Graph capture of the
   FlashInfer operator is outside the supported scope.
 - Each sequence can export at most one snapshot. Offset zero disables
@@ -78,13 +82,13 @@ are required unless a default is shown.
 
 ## Origin and Differences
 
-The wrapper combines vLLM's `MambaPrefillCheckpointExporter` with
+The layer combines vLLM's `MambaPrefillCheckpointExporter` with
 [FlashInfer-Ascend GLM KDA](https://gitcode.com/weixin_43383780/flashinfer-ascend/commit/d026e87d4199a32ad1ed5ae648b002cbf0a45b5c).
-It prepares contiguous ND tensors, passes both `checkpoint_offsets` and
+The KDA wrapper prepares contiguous ND tensors, passes both `checkpoint_offsets` and
 `checkpoint_output`, and requests VK final states in the same call.
 This avoids reloading a rounded BF16 snapshot to process the tail.
 The AscendC backend is ahead-of-time compiled.
-The wrapper reuses the existing Triton convolution exporter and initial-state
+The layer reuses the existing Triton convolution exporter and initial-state
 gather. It adds no JIT kernels or warmup registrations.
 
 ## Test Cases
@@ -129,16 +133,17 @@ starts `[0, 65, 82, 115]`. It processes all 115 tokens in one call. With
 The second sequence writes only its final recurrent state.
 
 ```python
-from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
-    build_plan,
-    chunk_kda_with_checkpoint,
-    save_conv_checkpoint,
-)
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter
 
+from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import build_plan, chunk_kda_with_checkpoint
+
+exporter = MambaPrefillCheckpointExporter(state_len=3)
 # The builder prepares the plan once for all layers.
 plan = build_plan(checkpoint, chunk)
 if plan is not None:
-    save_conv_checkpoint(plan.conv_checkpoint, raw_qkv, conv_state, starts, width=3)
+    exporter.export(
+        plan.conv_checkpoint, raw_qkv=raw_qkv, conv_state=conv_state.transpose(-1, -2), cu_seqlens=starts
+    )
     # The layer now applies its usual causal convolution to produce q, k and v.
     output = chunk_kda_with_checkpoint(
         q, k, v, raw_gate, raw_beta, state, state_indices, has_initial_state,

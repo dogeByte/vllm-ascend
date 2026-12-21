@@ -8,7 +8,7 @@ from inspect import signature
 
 import torch
 import torch_npu
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter, MambaPrefillCheckpointMetadata
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_ascend.device.device_config import is_310p, is_950
@@ -27,7 +27,7 @@ class KDACheckpointPlan:
     checkpoint_slots: torch.Tensor
 
 
-def build_plan(checkpoint: MambaPrefillCheckpointMetadata, chunk, *, num_decodes: int = 0) -> KDACheckpointPlan | None:
+def build_plan(checkpoint: MambaPrefillCheckpointMetadata, chunk, num_decodes: int = 0) -> KDACheckpointPlan | None:
     """Prepare per-sequence FlashInfer inputs and cache destinations once for all layers."""
     cu = chunk.cu_seqlens_host
     lengths = [right - left for left, right in zip(cu, cu[1:])]
@@ -66,17 +66,6 @@ def build_plan(checkpoint: MambaPrefillCheckpointMetadata, chunk, *, num_decodes
     )
 
 
-def save_conv_checkpoint(checkpoint, raw_qkv, conv_state, starts, width):
-    # The core convolution may reuse its input storage. Save the raw projected
-    # values first, through the same export contract as upstream vLLM.
-    MambaPrefillCheckpointExporter(state_len=width).export(
-        checkpoint,
-        raw_qkv=raw_qkv,
-        conv_state=conv_state.transpose(-1, -2),
-        cu_seqlens=starts,
-    )
-
-
 def _as_nd(tensor):
     return torch_npu.npu_format_cast(tensor.contiguous(), 2)
 
@@ -106,21 +95,9 @@ def load_flashinfer_kda():
 
 
 def chunk_kda_with_checkpoint(
-    q,
-    k,
-    v,
-    raw_gate,
-    raw_beta,
-    state,
-    state_indices,
-    has_initial_state,
-    metadata,
-    a_log,
-    dt_bias,
-    lower_bound,
-    *,
-    checkpoint_plan: KDACheckpointPlan,
-):
+    q, k, v, raw_gate, raw_beta, state, state_indices, has_initial_state,
+    metadata, a_log, dt_bias, lower_bound, checkpoint_plan: KDACheckpointPlan,
+):  # fmt: skip
     """Export a checkpoint and the final state without splitting the prefill."""
     flash_kda = load_flashinfer_kda()
     if flash_kda is None:

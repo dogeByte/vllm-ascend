@@ -67,20 +67,22 @@ def test_kda_rejects_unsupported_recurrent_state_dtype():
 
 
 @pytest.mark.parametrize(
-    "heads,budget,prefix_caching,available,expected",
+    "heads,batched,scheduled,prefix_caching,available,expected",
     [
-        (4, 131072, True, True, 32),
-        (8, 24576, True, True, 32),
-        (2, 24576, True, True, None),
-        (4, 131073, True, True, None),
-        (4, 24576, False, True, None),
-        (4, 24576, True, False, None),
+        (4, 131072, None, True, True, 32),
+        (8, 24576, None, True, True, 32),
+        (2, 24576, None, True, True, None),
+        (4, 131073, None, True, True, None),
+        (4, 131104, 131072, True, True, 32),
+        (4, 131104, 131073, True, True, None),
+        (4, 24576, None, False, True, None),
+        (4, 24576, None, True, False, None),
     ],
 )
-def test_kda_checkpoint_alignment(monkeypatch, heads, budget, prefix_caching, available, expected):
+def test_kda_checkpoint_alignment(monkeypatch, heads, batched, scheduled, prefix_caching, available, expected):
     layer, _ = make_layer_and_config("auto")
     layer.local_num_heads = heads
-    layer.scheduler_config = SimpleNamespace(max_num_batched_tokens=budget)
+    layer.scheduler_config = SimpleNamespace(max_num_batched_tokens=batched, max_num_scheduled_tokens=scheduled)
     layer.kv_transfer_config = None
     layer.cache_config.enable_prefix_caching = prefix_caching
     monkeypatch.setattr(kda_prefill_checkpoint, "load_flashinfer_kda", lambda: object() if available else None)

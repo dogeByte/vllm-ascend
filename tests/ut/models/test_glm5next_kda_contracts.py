@@ -225,23 +225,13 @@ def test_prefill_checkpoint_single_call_and_cache_isolation(monkeypatch, builder
     backend = MagicMock(side_effect=flash_kda)
     monkeypatch.setattr(checkpoint, "load_flashinfer_kda", lambda: backend)
     monkeypatch.setattr(checkpoint.torch_npu, "npu_format_cast", lambda tensor, fmt: tensor)
+    indices = torch.tensor([4, 0, 3, 2, 1])
     # The second forward must read the first forward's final states, including
     # those of the two previously fresh requests. Each forward rewrites its snapshots.
     for step, values in enumerate(([10, 12, 24, 20, 22, 20], [30, 32, 44, 40, 42, 40])):
+        has_initial = torch.tensor([True, False, step > 0, True, step > 0])
         output = checkpoint.chunk_kda_with_checkpoint(
-            x,
-            x,
-            x,
-            x,
-            x[..., 0],
-            state,
-            torch.tensor([4, 0, 3, 2, 1]),
-            torch.tensor([True, False, step > 0, True, step > 0]),
-            chunk,
-            torch.zeros(1),
-            torch.zeros(1),
-            -5.0,
-            checkpoint_plan=plan,
+            x, x, x, x, x[..., 0], state, indices, has_initial, chunk, torch.zeros(1), torch.zeros(1), -5.0, plan
         )
         assert backend.call_count == step + 1
         assert torch.equal(output, x)

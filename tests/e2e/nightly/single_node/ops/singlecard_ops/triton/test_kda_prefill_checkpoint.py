@@ -8,13 +8,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointMetadata
+from vllm.model_executor.layers.mamba.checkpoint import MambaPrefillCheckpointExporter, MambaPrefillCheckpointMetadata
 
 from vllm_ascend.ops.triton.kda.kda_prefill_checkpoint import (
     build_plan,
     chunk_kda_with_checkpoint,
     load_flashinfer_kda,
-    save_conv_checkpoint,
 )
 
 
@@ -90,9 +89,12 @@ def test_kda_prefill_checkpoint(heads, lengths, offsets, state_dtype, conv_dtype
     conv = torch.full((pages, width + 2, raw.size(1)), -1, dtype=conv_dtype)
     conv_device = conv.npu()
     starts = torch.tensor(cu, dtype=torch.int32, device="npu")
+    exporter = MambaPrefillCheckpointExporter(state_len=width)
     for projected in (raw, -raw):
         raw_device = projected.npu()
-        save_conv_checkpoint(plan.conv_checkpoint, raw_device, conv_device, starts, width)
+        exporter.export(
+            plan.conv_checkpoint, raw_qkv=raw_device, conv_state=conv_device.transpose(-1, -2), cu_seqlens=starts
+        )
         for start, offset, slot in zip(cu[:-1], offsets, slots, strict=True):
             if offset:
                 conv[slot, :width] = projected[start + offset - width : start + offset]
@@ -107,33 +109,21 @@ def test_kda_prefill_checkpoint(heads, lengths, offsets, state_dtype, conv_dtype
     dt_bias = torch.randn(heads * 128, generator=rng)
     pool = torch.randn(pages, heads + 1, 128, 128, generator=rng, dtype=state_dtype)
     device_pool = pool.npu()
+    q, k, v = qkv.npu().unbind(2)
+    state = device_pool[:, :heads]
+    indices = torch.tensor(active, dtype=torch.int32, device="npu")
+    flags = torch.tensor(has_initial, device="npu")
     output = chunk_kda_with_checkpoint(
-        *qkv.npu().unbind(2),
-        gate.npu(),
-        beta.npu(),
-        device_pool[:, :heads],
-        torch.tensor(active, dtype=torch.int32, device="npu"),
-        torch.tensor(has_initial, device="npu"),
-        chunk,
-        a_log.npu(),
-        dt_bias.npu(),
-        lower_bound,
-        checkpoint_plan=plan,
+        q, k, v, gate.npu(), beta.npu(), state, indices, flags, chunk, a_log.npu(), dt_bias.npu(), lower_bound, plan
     ).cpu()
     assert output.shape == gate.shape and output.dtype == torch.bfloat16
     result = device_pool.cpu()
     untouched = set(range(pages))
     for i, (start, end) in enumerate(zip(cu[:-1], cu[1:], strict=True)):
         initial = pool[active[i], :heads] if has_initial[i] else torch.zeros_like(pool[active[i], :heads])
+        qi, ki, vi = qkv[0, start:end].unbind(1)
         expected, final, saved = _reference(
-            *qkv[0, start:end].unbind(1),
-            gate[0, start:end],
-            beta[0, start:end],
-            a_log,
-            dt_bias,
-            lower_bound,
-            initial,
-            offsets[i],
+            qi, ki, vi, gate[0, start:end], beta[0, start:end], a_log, dt_bias, lower_bound, initial, offsets[i]
         )
         _check_precision(output[0, start:end], expected)
         _check_precision(result[active[i], :heads], final)
