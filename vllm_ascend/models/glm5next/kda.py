@@ -6,17 +6,20 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
+import torch_npu
 from torch import nn
 from transformers import Glm5NextTextConfig
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import ParallelConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import divide, get_pcp_group, get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.forward_context import get_forward_context
 from vllm.logger import logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.mamba.gdn.base import GatedDeltaNetAttention
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -27,7 +30,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 
-from vllm_ascend.ascend_config import get_ascend_config
+from vllm_ascend.ascend_config import get_ascend_config, is_mega_moe_supported
 from vllm_ascend.attention.utils import (
     maybe_save_kv_layer_to_connector,
     wait_for_kv_layer_from_connector,
@@ -41,6 +44,7 @@ from vllm_ascend.models.glm5next.recoverssm_config import use_glm_recoverssm
 from vllm_ascend.ops.recurrent_pcp import prepare_recurrent_pcp_config
 from vllm_ascend.ops.triton.kda.chunked_verify import KDAChunkedVerifyWorkspace
 from vllm_ascend.ops.triton.kda.recoverssm import kda_recoverssm_verify
+from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata as GDNAttentionMetadata
@@ -144,6 +148,95 @@ def _get_kda_parallel_rank(tp_group, pcp_group) -> int:
     return tp_group.rank_in_group * pcp_group.world_size + pcp_group.rank_in_group
 
 
+def can_fuse_aiv_projection(layer, x: torch.Tensor, group: GroupCoordinator) -> bool:
+    """Check unquantized A3 token projections independently of the sequence-parallel policy."""
+    if not get_current_hardware_profile().supports(HardwareCapability.AIV_PROJECTION_COLLECTIVES):
+        return False
+    if x.device.type != "npu" or x.ndim != 2 or not x.numel() or torch.is_grad_enabled():
+        return False
+    if x.dtype != torch.bfloat16 or not 256 <= x.shape[1] < 65535:
+        return False
+    if layer.bias is not None or not isinstance(layer.quant_method, UnquantizedLinearMethod):
+        return False
+    if group.world_size not in (2, 4, 8):
+        return False
+    weight = getattr(layer, "weight", None)
+    if weight is None or getattr(layer, "custom_op", None) is not None:
+        return False
+    if weight.device != x.device or weight.dtype != x.dtype or weight.ndim != 2 or not weight.numel():
+        return False
+    if weight.shape[1] != x.shape[1] or not (weight.is_contiguous() or weight.t().is_contiguous()):
+        return False
+    return torch_npu.get_npu_format(x) == torch_npu.get_npu_format(weight) == ACL_FORMAT_FRACTAL_ND
+
+
+def can_fuse_agmm(layer, x: torch.Tensor, group: GroupCoordinator) -> bool:
+    """AllGather + MatMul for the merged input projection."""
+    return (
+        can_fuse_aiv_projection(layer, x, group)
+        and isinstance(layer, ColumnParallelLinear)
+        and not layer.gather_output
+        and callable(getattr(torch_npu, "npu_all_gather_base_mm", None))
+    )
+
+
+def can_fuse_mmrs(layer, x: torch.Tensor, group: GroupCoordinator) -> bool:
+    """MatMul + ReduceScatter for the output projection of a pure prefill batch."""
+    if not get_current_hardware_profile().supports(HardwareCapability.MM_REDUCE_SCATTER_BF16):
+        return False
+    if not can_fuse_aiv_projection(layer, x, group):
+        return False
+    # reduce_results controls the separate TP reduction after the PCP collective.
+    if not layer.input_is_parallel or not callable(getattr(torch_npu, "npu_mm_reduce_scatter_base", None)):
+        return False
+    if layer.weight.shape[0] != layer.output_size or not layer.weight.is_contiguous():
+        return False
+    config = layer.vllm_config
+    if config is None or config.lora_config is not None:
+        return False
+    # MegaMoE already owns the AI CPU communication resources required by MMRS.
+    if get_ascend_config().enable_fused_mc2 and is_mega_moe_supported():
+        return False
+    # Sharded decode and dummy batches can also carry a PCP output mapping.
+    metadata = get_forward_context().attn_metadata[layer.prefix.removesuffix(".o_proj")]
+    batch = metadata.pcp_context.global_batch
+    return (
+        metadata.num_prefills > 0
+        and metadata.num_decodes == 0
+        and metadata.num_spec_decodes == 0
+        and not batch.is_dummy
+        and bool(batch.is_prefilling_np.all())
+    )
+
+
+def prepare_aiv_projection_args(layer, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Normalize the input layout and transpose the projection weight."""
+    return x.contiguous(), layer.weight.t()
+
+
+def try_matmul_reduce_scatter(
+    layer, x: torch.Tensor, group: GroupCoordinator, *, indices: torch.Tensor | slice | None = None
+) -> torch.Tensor | None:
+    """Scatter projected rows on the token group, leaving any TP reduction to the caller."""
+    if not can_fuse_mmrs(layer, x, group):
+        return None
+    if isinstance(indices, slice):
+        x, indices = x[indices], None
+    elif indices is not None and indices.ndim != 1:
+        return None
+    rows = x.shape[0] if indices is None else indices.numel()
+    if not rows or rows % group.world_size:
+        return None
+
+    from vllm_ascend.device.device_op import DeviceOperator
+
+    x, weight = prepare_aiv_projection_args(layer, x if indices is None else x[indices])
+    backend = group.device_group._get_backend(torch.device("npu"))
+    hcom = backend.get_hccl_comm_name(group.rank_in_group)
+    # TODO: Replace this direct call with SequenceParallelMMReduceScatterOp once it supports PCP groups.
+    return DeviceOperator.npu_mm_reduce_scatter_base(x, weight, hcom, group.world_size, reduce_op="sum")
+
+
 class PCPColumnParallelLinear(ColumnParallelLinear):
     """Column-parallel projection using combined TP and PCP head shards."""
 
@@ -195,6 +288,7 @@ class PCPRowParallelLinear(RowParallelLinear):
         self.disable_tp = False
         self.tp_size = shard_count
         self.tp_rank = rank
+        self.vllm_config: VllmConfig | None = None
         self.update_param_tp_status()
 
     def forward(self, input_, pcp_output_indices=None):
@@ -202,15 +296,19 @@ class PCPRowParallelLinear(RowParallelLinear):
             input_parallel = input_
         else:
             input_parallel = input_.chunk(self.tp_size, dim=-1)[self.tp_rank].contiguous()
-        bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
-        output = self.quant_method.apply(self, input_parallel, bias)
-        # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
-        # It does not reduce over PCP, so always combine those shards here.
-        if self.pcp_group is not None and self.pcp_group.world_size > 1:
-            if pcp_output_indices is not None:
-                output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
-            else:
-                output = self.pcp_group.all_reduce(output)
+        output = None
+        if self.pcp_group is not None and pcp_output_indices is not None:
+            output = try_matmul_reduce_scatter(self, input_parallel, self.pcp_group, indices=pcp_output_indices)
+        if output is None:
+            bias = None if self.tp_rank > 0 or self.skip_bias_add else self.bias
+            output = self.quant_method.apply(self, input_parallel, bias)
+            # The decoder can defer TP reduction to sequence-parallel reduce-scatter.
+            # It does not reduce over PCP, so always combine those shards here.
+            if self.pcp_group is not None and self.pcp_group.world_size > 1:
+                if pcp_output_indices is not None:
+                    output = self.pcp_group.reduce_scatter(output[pcp_output_indices], dim=0)
+                else:
+                    output = self.pcp_group.all_reduce(output)
         if self.reduce_results and self.tp_group.world_size > 1:
             if self.pcp_group is None and pcp_output_indices is not None:
                 output = self.tp_group.reduce_scatter(output[pcp_output_indices], dim=0)
@@ -547,6 +645,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             quant_config=saved_quant_config,
             prefix=f"{prefix}.o_proj",
         )
+        if isinstance(self.o_proj, PCPRowParallelLinear):
+            self.o_proj.vllm_config = vllm_config
 
         compilation_config = get_current_vllm_config().compilation_config
         if prefix in compilation_config.static_forward_context:
@@ -639,6 +739,29 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
+        return self._finish_input_projection(projected)
+
+    def _pcp_input_projection(
+        self, hidden_states: torch.Tensor, restore_idx: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        projection = self.in_proj_qkvbfg_a
+        if can_fuse_agmm(projection, hidden_states, self.pcp_group):
+            from vllm_ascend.ops.agmm import all_gather_matmul
+
+            x, weight = prepare_aiv_projection_args(projection, hidden_states)
+            projected = all_gather_matmul(x, weight, group=self.pcp_group)[restore_idx]
+            return self._finish_input_projection(projected)
+
+        # Restore request order on every rank before recurrent state updates.
+        gathered = self.pcp_group.all_gather(hidden_states, dim=0)
+        gathered = gathered[restore_idx]
+        result = projection(gathered)
+        del gathered
+        return self._finish_input_projection(result[0] if isinstance(result, tuple) else result)
+
+    def _finish_input_projection(
+        self, projected: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         qkv, beta_raw, f_a, g_a = projected.split(
             [
                 3 * self.local_projection_size,
@@ -670,18 +793,8 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         attn_metadata_raw = get_forward_context().attn_metadata
         attn_metadata = attn_metadata_raw.get(self.prefix) if isinstance(attn_metadata_raw, dict) else None
         pcp_context = getattr(attn_metadata, "pcp_context", None)
-        gather_pcp_tokens = pcp_context is not None and (
-            self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill
-        )
-        local_num_tokens = hidden_states.size(0)
-        if gather_pcp_tokens:
-            assert pcp_context is not None
-            assert pcp_context.padded_gather_idx is not None
-            # Restore both split prefills and single-owner decodes to global
-            # request order. Every rank must advance its KDA state, including
-            # ranks with no local requests and requests whose owner changes.
-            # State heads are sharded across the combined TP and PCP ranks.
-            hidden_states = self.pcp_group.all_gather(hidden_states, dim=0)[pcp_context.hidden_restore_idx]
+        if pcp_context is not None and not (self.is_pcp_decode_sharded or pcp_context.global_batch.has_prefill):
+            pcp_context = None
         if self.projection_tp is not None:
             projections = self.projection_tp.project(self, hidden_states)
             if projections is None:
@@ -692,9 +805,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             qkv, g1, beta, g2 = projections
             core_attn_out = hidden_states.new_zeros((1, qkv.shape[0], self.local_num_heads, self.head_dim))
         else:
-            qkv, g1, beta, g2 = self._input_projection(hidden_states)
+            if pcp_context is not None:
+                assert pcp_context.padded_gather_idx is not None
+                qkv, g1, beta, g2 = self._pcp_input_projection(hidden_states, pcp_context.hidden_restore_idx)
+            else:
+                qkv, g1, beta, g2 = self._input_projection(hidden_states)
             core_attn_out = torch.empty(
-                (1, hidden_states.size(0), self.local_num_heads, self.head_dim),
+                (1, qkv.shape[0], self.local_num_heads, self.head_dim),
                 dtype=hidden_states.dtype,
                 device=hidden_states.device,
             )
@@ -706,26 +823,52 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
             beta=beta,
             core_attn_out=core_attn_out,
         )
-        core_attn_out = self.o_norm(core_attn_out, g2)
-        core_attn_out = core_attn_out.reshape(core_attn_out.size(1), -1)
-        use_pcp_reduce_scatter = False
-        if gather_pcp_tokens:
-            assert pcp_context is not None
+        return self._output_projection(
+            core_attn_out,
+            g2,
+            local_num_tokens=hidden_states.size(0),
+            output_buffer=output_buffer,
+            pcp_context=pcp_context,
+        )
+
+    def _output_projection(
+        self,
+        core_attn_out: torch.Tensor,
+        g2: torch.Tensor,
+        local_num_tokens: int,
+        output_buffer: torch.Tensor | None,
+        pcp_context=None,
+    ) -> torch.Tensor | None:
+        """Normalize and project in request order or directly into rank-local output rows."""
+        indices: torch.Tensor | slice | None = None
+        if pcp_context is not None:
             if pcp_context.padded_gather_idx.numel() != self.pcp_size * local_num_tokens:
                 raise RuntimeError("KDA PCP token mapping does not match the rank-local model input.")
             # Sharded decodes have one owner, just like prefill chunks. Only
             # replicated mixed batches need the full AllReduce output.
-            use_pcp_reduce_scatter = isinstance(self.o_proj, PCPRowParallelLinear) and (
+            if isinstance(self.o_proj, PCPRowParallelLinear) and (
                 self.is_pcp_decode_sharded or bool(pcp_context.global_batch.is_prefilling_np.all())
-            )
-        if use_pcp_reduce_scatter:
-            assert pcp_context is not None
-            logger.info_once("KDA PCP sharded output uses packed ReduceScatter.")
-            output = self.o_proj(core_attn_out, pcp_output_indices=pcp_context.padded_gather_idx)[0]
+            ):
+                indices = pcp_context.padded_gather_idx
+        if (
+            indices is not None
+            and get_current_hardware_profile().supports(HardwareCapability.KDA_PCP_PACKED_OUTPUT)
+            and self.o_proj.pcp_group is not None
+            and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and getattr(self.o_norm, "supports_token_indices", False)
+        ):
+            core_attn_out = self.o_norm(core_attn_out, g2, token_indices=pcp_context.padded_gather_idx)
+            # Indexed RMSNorm already produced the rows in scatter order.
+            indices = slice(None)
+        else:
+            core_attn_out = self.o_norm(core_attn_out, g2)
+        core_attn_out = core_attn_out.squeeze(0).flatten(1)
+        if indices is not None:
+            logger.info_once("KDA PCP sharded output uses ReduceScatter.")
+            output = self.o_proj(core_attn_out, pcp_output_indices=indices)[0]
         else:
             output = self.o_proj(core_attn_out)[0]
-            if gather_pcp_tokens:
-                assert pcp_context is not None
+            if pcp_context is not None:
                 local_start = self.pcp_rank * local_num_tokens
                 local_indices = pcp_context.padded_gather_idx[local_start : local_start + local_num_tokens]
                 if output_buffer is None:

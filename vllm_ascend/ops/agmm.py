@@ -4,7 +4,7 @@
 
 import torch
 import torch_npu
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8DynamicTokenSym, kMxfp8Dynamic
@@ -132,12 +132,23 @@ def init_agmm_v3_context(k: int, min_rows: int) -> int | None:
 
 
 def all_gather_matmul(
-    x: torch.Tensor, weight: torch.Tensor, x_scale: torch.Tensor, weight_scale: torch.Tensor
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    x_scale: torch.Tensor | None = None,
+    weight_scale: torch.Tensor | None = None,
+    group: GroupCoordinator | None = None,
 ) -> torch.Tensor:
-    """Gather INT8 token shards and return this rank's BF16 output columns, including padding."""
-    group = get_tp_group()
+    """Gather token shards and project this rank's columns with FP16, BF16 or INT8 weights."""
+    group = get_tp_group() if group is None else group
     backend = group.device_group._get_backend(torch.device("npu"))
     hcom = backend.get_hccl_comm_name(group.rank_in_group)
+    if x_scale is None and weight_scale is None:
+        output, _ = torch_npu.npu_all_gather_base_mm(
+            x, weight, hcom, group.world_size, gather_output=True, comm_mode="aiv"
+        )
+        return output
+    if x_scale is None or weight_scale is None:
+        raise ValueError("x_scale and weight_scale must be provided together")
     output, _ = torch_npu.npu_all_gather_base_mm(
         x,
         weight,
