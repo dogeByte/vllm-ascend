@@ -7,16 +7,15 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config import CUDAGraphMode
-from vllm.forward_context import override_forward_context
 from vllm.model_executor import custom_op, parameter
 from vllm.model_executor.layers import linear
 
 import vllm_ascend.models.glm5next.kda as model_kda
-from vllm_ascend.device.device_op import DeviceOperator
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
 from vllm_ascend.models.glm5next.model import Glm5NextForCausalLM
 from vllm_ascend.models.glm5next.recoverssm_config import validate_glm_recoverssm
+from vllm_ascend.ops import agmm
 from vllm_ascend.ops.triton.kda import chunked_verify
 from vllm_ascend.utils import ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
 
@@ -383,23 +382,37 @@ def test_joint_output_projection_reduces_pcp_before_optional_tp(monkeypatch, par
 
 
 @torch.inference_mode()
-def test_aiv_projection_eligibility(monkeypatch):
+def test_pcp_agmm_eligibility(monkeypatch):
     device = SimpleNamespace(type="npu")
     # TP x PCP weight shards can outnumber the ranks in the PCP collective.
-    layer = SimpleNamespace(bias=None, quant_method=linear.UnquantizedLinearMethod(), tp_size=16)
+    layer = Mock(
+        spec=linear.ColumnParallelLinear,
+        bias=None,
+        gather_output=False,
+        custom_op=None,
+        quant_method=linear.UnquantizedLinearMethod(),
+        tp_size=16,
+    )
     ND, NZ = ACL_FORMAT_FRACTAL_ND, ACL_FORMAT_FRACTAL_NZ
-    monkeypatch.setattr(model_kda.torch_npu, "get_npu_format", lambda t: t.npu_format, raising=False)
+    group = Mock(rank_in_group=1)
+    group.device_group._get_backend.return_value.get_hccl_comm_name.return_value = "pcp"
+    output = object()
+    agmm_op = Mock(return_value=(output, None))
+    monkeypatch.setattr(agmm.torch_npu, "npu_all_gather_base_mm", agmm_op, raising=False)
+    monkeypatch.setattr(agmm.torch_npu, "get_npu_format", lambda t: t.npu_format, raising=False)
 
-    def can_fuse(ranks=2, width=256, dtype=torch.bfloat16, chip=AscendDeviceType.A3, formats=(ND, ND)):
-        monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(chip))
+    def can_fuse(ranks=2, width=256, dtype=torch.bfloat16, formats=(ND, ND)):
+        group.world_size = ranks
         x = Mock(device=device, dtype=dtype, ndim=2, shape=(4, width), npu_format=formats[0])
         layer.weight = Mock(device=device, dtype=dtype, ndim=2, shape=(16, width), npu_format=formats[1])
         x.numel.return_value = 4 * width
         layer.weight.numel.return_value = 16 * width
         layer.weight.is_contiguous.return_value = True
-        return model_kda.can_fuse_aiv_projection(layer, x, SimpleNamespace(world_size=ranks))
+        return agmm.try_pcp_all_gather_matmul(layer, x, group) is output
 
     assert can_fuse()
+    assert agmm_op.call_args.args[2:] == ("pcp", 2)
+    assert agmm_op.call_args.kwargs == {"gather_output": True, "comm_mode": "aiv"}
     assert can_fuse(ranks=4, width=65534)
     assert can_fuse(ranks=8)
     for dtype in (torch.float16, torch.float32):
@@ -410,91 +423,68 @@ def test_aiv_projection_eligibility(monkeypatch):
     assert not can_fuse(width=65535)
     assert not can_fuse(ranks=3)
     assert not can_fuse(ranks=16)
-    assert not can_fuse(chip=AscendDeviceType.A2)
+    layer.gather_output = True
+    assert not can_fuse()
+    layer.gather_output = False
     layer.bias = torch.zeros(16)
     assert not can_fuse()
     layer.bias, layer.quant_method = None, object()
     assert not can_fuse()
 
 
-@pytest.fixture
-def aiv_group(monkeypatch, parallel_groups):
-    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
-    monkeypatch.setattr(model_kda, "can_fuse_aiv_projection", lambda *args: True)
-    monkeypatch.setattr(model_kda.torch_npu, "npu_mm_reduce_scatter_base", Mock(), raising=False)
-    parallel_groups.device_group = Mock()
-    parallel_groups.device_group._get_backend.return_value.get_hccl_comm_name.return_value = "pcp"
-    return parallel_groups
-
-
-def test_pcp_input_projection_restores_request_order(monkeypatch, aiv_group):
+@pytest.mark.parametrize(
+    "chip,can_fuse", [(AscendDeviceType.A3, True), (AscendDeviceType.A3, False), (AscendDeviceType.A2, True)]
+)
+def test_pcp_input_projection_restores_request_order(monkeypatch, parallel_groups, chip, can_fuse):
+    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(chip))
     projection = model_kda.PCPColumnParallelLinear(2, 12, bias=False, gather_output=False, params_dtype=torch.float32)
     projection.weight_loader(projection.weight, torch.arange(24, dtype=torch.float32).reshape(12, 2))
-    layer = SimpleNamespace(in_proj_qkvbfg_a=projection, pcp_group=aiv_group, _finish_input_projection=lambda x: x)
+    layer = SimpleNamespace(
+        in_proj_qkvbfg_a=projection, pcp_group=parallel_groups, _finish_input_projection=lambda x: x
+    )
     gathered = torch.arange(16, dtype=torch.float32).view(8, 2)
     restore = torch.tensor([6, 0, 3])
+    local = gathered[4:6]
     expected = gathered[restore] @ projection.weight.t()
+    fused = Mock(return_value=gathered @ projection.weight.t() if can_fuse else None)
+    monkeypatch.setattr(agmm, "try_pcp_all_gather_matmul", fused)
+    parallel_groups.all_gather.return_value = gathered
 
-    def all_gather_mm(local, weight, comm, ranks, *, gather_output, comm_mode):
-        assert (comm, ranks, gather_output, comm_mode) == ("pcp", 4, True, "aiv")
-        torch.testing.assert_close(local, gathered[4:6])
-        return gathered @ weight, gathered
-
-    monkeypatch.setattr(model_kda.torch_npu, "npu_all_gather_base_mm", all_gather_mm, raising=False)
-    project = model_kda.Glm5NextLinearAttention._pcp_input_projection
-    torch.testing.assert_close(project(layer, gathered[4:6], restore), expected)
-    aiv_group.all_gather.assert_not_called()
-
-    monkeypatch.setattr(model_kda.torch_npu, "npu_all_gather_base_mm", None)
-    aiv_group.all_gather.return_value = gathered
-    torch.testing.assert_close(project(layer, gathered[4:6], restore), expected)
-    aiv_group.all_gather.assert_called_once()
-
-
-@pytest.mark.parametrize("indices", [torch.arange(3), slice(0), torch.arange(4).view(2, 2)])
-def test_invalid_scatter_indices_skip_collective(monkeypatch, indices):
-    group = Mock(world_size=4)
-    fused = Mock()
-    monkeypatch.setattr(model_kda, "can_fuse_mmrs", lambda *args: True)
-    monkeypatch.setattr(DeviceOperator, "npu_mm_reduce_scatter_base", fused)
-    assert model_kda.try_matmul_reduce_scatter(Mock(), torch.ones(4, 256), group, indices=indices) is None
-    fused.assert_not_called()
+    output = model_kda.Glm5NextLinearAttention._pcp_input_projection(layer, local, restore)
+    torch.testing.assert_close(output, expected)
+    if chip == AscendDeviceType.A3:
+        fused.assert_called_once_with(projection, local, parallel_groups)
+    else:
+        fused.assert_not_called()
+    if chip == AscendDeviceType.A3 and can_fuse:
+        parallel_groups.all_gather.assert_not_called()
+    else:
+        parallel_groups.all_gather.assert_called_once_with(local, dim=0)
 
 
-@pytest.mark.parametrize("indexed_norm,num_rows", [(False, 8), (True, 16384)])
-def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, aiv_group, indexed_norm, num_rows):
+@pytest.mark.parametrize("indexed_norm", [False, True])
+def test_pcp_prefill_selects_rows_once_and_reduces_tp(monkeypatch, parallel_groups, indexed_norm):
+    monkeypatch.setattr(model_kda, "get_current_hardware_profile", lambda: get_hardware_profile(AscendDeviceType.A3))
     tp = SimpleNamespace(world_size=2, rank_in_group=1, all_reduce=lambda x: x * 2)
     monkeypatch.setattr(model_kda, "get_tp_group", lambda: tp)
-    projection = model_kda.PCPRowParallelLinear(16, 3, bias=False, params_dtype=torch.float32, prefix="layer.o_proj")
-    projection.vllm_config = SimpleNamespace(lora_config=None)
+    projection = model_kda.PCPRowParallelLinear(16, 3, bias=False, params_dtype=torch.float32)
     projection.weight.weight_loader(projection.weight, torch.arange(48, dtype=torch.float32).reshape(3, 16))
-    mapping = torch.tensor([0, 6, 1, 5, 2, 4, 3, 0]).repeat_interleave(num_rows // 8)
-    batch = SimpleNamespace(is_prefilling_np=torch.tensor([True]), is_dummy=False)
-    context = SimpleNamespace(padded_gather_idx=mapping, global_batch=batch)
-    metadata = SimpleNamespace(num_prefills=1, num_decodes=0, num_spec_decodes=0, pcp_context=context)
+    mapping = torch.tensor([0, 6, 1, 5, 2, 4, 3, 0])
+    context = SimpleNamespace(
+        padded_gather_idx=mapping, global_batch=SimpleNamespace(is_prefilling_np=torch.tensor([True]))
+    )
     x = torch.arange(14, dtype=torch.float32).view(1, 7, 1, 2)
     normalized = x[:, mapping] if indexed_norm else x
     norm = Mock(supports_token_indices=indexed_norm, return_value=normalized)
     layer = SimpleNamespace(pcp_size=4, is_pcp_decode_sharded=False, o_norm=norm, o_proj=projection)
 
-    def mm_reduce_scatter(rows, weight, comm, ranks, *, reduce_op):
-        assert (comm, ranks, reduce_op) == ("pcp", 4, "sum")
-        if indexed_norm:
-            assert rows.data_ptr() == normalized.data_ptr()
-        return (rows @ weight * ranks).chunk(ranks)[2]
-
-    monkeypatch.setattr(DeviceOperator, "npu_mm_reduce_scatter_base", mm_reduce_scatter)
-    ascend_config = SimpleNamespace()
-    monkeypatch.setattr(model_kda, "get_ascend_config", lambda: ascend_config)
-    monkeypatch.setattr(model_kda, "is_mega_moe_supported", lambda: True)
-    local_indices = mapping.chunk(aiv_group.world_size)[aiv_group.rank_in_group]
-    expected = x[0, local_indices, 0] @ projection.weight.t() * 8
-    project = model_kda.Glm5NextLinearAttention._output_projection
-    with override_forward_context(SimpleNamespace(attn_metadata={"layer": metadata})):
-        for mega_moe in (False, True):
-            ascend_config.enable_fused_mc2 = mega_moe
-            aiv_group.reduce_scatter = Mock(side_effect=lambda rows, dim: (rows * 4).chunk(4, dim=dim)[2])
-            output = project(layer, x, x, local_indices.numel(), None, context)
-            torch.testing.assert_close(output, expected)
-            assert norm.call_args.kwargs.get("token_indices") is (mapping if indexed_norm else None)
-            assert aiv_group.reduce_scatter.call_count == int(mega_moe)
+    group = parallel_groups
+    group.reduce_scatter = Mock(
+        side_effect=lambda rows, dim: (rows * group.world_size).chunk(group.world_size, dim=dim)[group.rank_in_group]
+    )
+    local_indices = mapping.chunk(group.world_size)[group.rank_in_group]
+    expected = x[0, local_indices, 0] @ projection.weight.t() * (group.world_size * tp.world_size)
+    output = model_kda.Glm5NextLinearAttention._output_projection(layer, x, x, local_indices.numel(), None, context)
+    torch.testing.assert_close(output, expected)
+    assert norm.call_args.kwargs.get("token_indices") is (mapping if indexed_norm else None)
+    group.reduce_scatter.assert_called_once()

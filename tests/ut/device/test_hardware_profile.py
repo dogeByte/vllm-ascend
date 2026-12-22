@@ -80,7 +80,7 @@ _EXPECTED_CAPABILITIES = {
         HardwareCapability.KIMI_DECODE_FUSED_OPS,
         HardwareCapability.KDA_CHUNKED_VERIFY,
         HardwareCapability.KDA_PCP_PACKED_OUTPUT,
-        HardwareCapability.AIV_PROJECTION_COLLECTIVES,
+        HardwareCapability.KDA_PCP_AGMM,
         HardwareCapability.NATIVE_INT8_SPARSE,
         HardwareCapability.MINIMAX_M3_GBSA_METADATA_REUSE,
         HardwareCapability.MINIMAX_M3_INT8_SPARSE_ATTENTION,

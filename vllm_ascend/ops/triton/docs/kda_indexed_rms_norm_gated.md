@@ -15,7 +15,7 @@
   apply affine parameters and the gate, and store directly in selected order.
   This avoids a separate output indexing kernel and its intermediate tensor.
 - **Supported modes**: The shared Triton implementation supports Atlas A2/A3.
-  The AIV projection integration is enabled on Atlas A3. Other product families
+  The GLM PCP integration is enabled on Atlas A3. Other product families
   retain their existing dispatch; no new support is claimed here.
 
 ## Parameters
@@ -84,7 +84,7 @@ recompilation, and distinguish operator replay from model service startup.
 
 ```bash
 pytest -sv tests/e2e/nightly/single_node/ops/singlecard_ops/triton/test_glm_kda_indexed_norm.py
-pytest -sv tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_dcp_a2a.py::test_glm_pcp_projections
+pytest -sv tests/e2e/nightly/single_node/ops/multicard_ops_a3/test_dcp_a2a.py::test_glm_pcp_agmm
 ```
 
 The device regression uses FP16/BF16 and int32/int64 indices, dense and packed
@@ -99,8 +99,8 @@ of elements must satisfy `abs(error) <= atol + rtol * abs(reference)`, with
 also be at most 0.1 and 1.0 respectively. Input, gate, weight and index storage
 contents must remain unchanged.
 
-The A3 distributed regression exercises actual AllGatherMatmul and
-MatmulReduceScatter with 2/4/8 ranks, BF16 and K=256/1024. It checks request
-order against separate HCCL collectives and FP32 matmul, and verifies that the
-fused device functions ran. It requires the corresponding number of NPU devices.
-Use an eight-device A3 runner to cover all three group sizes.
+The A3 distributed regression checks BF16 AllGatherMatmul with 2/4/8 PCP ranks
+and K=256/1024. It verifies that the fused input projection runs and restores
+request order by comparing its output with HCCL AllGather followed by FP32 matmul
+and the same row selection. Use an eight-device A3 runner to cover all three
+group sizes.
