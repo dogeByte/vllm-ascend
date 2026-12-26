@@ -140,6 +140,139 @@ def write_keypool_caches(
     )
 
 
+@triton.jit(do_not_specialize=["tokens", "tail_blocks", "key_stride", "gate_stride"])
+def _scatter_keypool_projection_kernel(
+    writes,
+    retained,
+    key,
+    gate,
+    tail,
+    tokens,
+    tail_blocks,
+    key_stride,
+    gate_stride,
+    PAGE_ROWS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    row = tl.program_id(0)
+    dst = tl.load(writes + row).to(tl.int64)
+    src = tl.load(retained + row).to(tl.int64)
+    valid = (dst >= 0) & (dst // PAGE_ROWS < tail_blocks) & (dst % PAGE_ROWS < CAPACITY)
+    if valid & (src >= 0) & (src < tokens):
+        # Even an evicted compressed slot can contribute to a later rollback.
+        d = tl.arange(0, HEAD_DIM)
+        k = tl.load(key + src * key_stride + d)
+        g = tl.load(gate + src * gate_stride + d)
+        tl.store(tail + dst * (2 * HEAD_DIM) + d, k)
+        tl.store(tail + dst * (2 * HEAD_DIM) + HEAD_DIM + d, g)
+
+
+@triton.jit(do_not_specialize=["tokens", "tail_blocks", "cache_blocks"])
+def _pool_four_keys_int8_kernel(
+    writes,
+    retained,
+    slots,
+    tail,
+    ape,
+    cache,
+    scales,
+    tokens,
+    tail_blocks,
+    cache_blocks,
+    PAGE_ROWS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    CACHE_STRIDE: tl.constexpr,
+    SCALE_STRIDE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    dst = tl.load(writes + row).to(tl.int64)
+    src = tl.load(retained + row).to(tl.int64)
+    valid = (dst >= 0) & (dst // PAGE_ROWS < tail_blocks) & (dst % PAGE_ROWS < CAPACITY)
+    if valid & (src >= 0) & (src < tokens):
+        # Only live pool boundaries have a nonnegative per-token slot.
+        slot = tl.load(slots + src).to(tl.int64)
+        if (slot >= 0) & (slot // BLOCK_SIZE < cache_blocks):
+            d = tl.arange(0, HEAD_DIM)
+            # Padded pages may have more physical rows than the logical ring.
+            end = dst % PAGE_ROWS
+            page = dst - end
+            row0 = (page + (end + CAPACITY - 3) % CAPACITY) * (2 * HEAD_DIM)
+            row1 = (page + (end + CAPACITY - 2) % CAPACITY) * (2 * HEAD_DIM)
+            row2 = (page + (end + CAPACITY - 1) % CAPACITY) * (2 * HEAD_DIM)
+            row3 = dst * (2 * HEAD_DIM)
+            s0 = tl.load(tail + row0 + HEAD_DIM + d) + tl.load(ape + d)
+            s1 = tl.load(tail + row1 + HEAD_DIM + d) + tl.load(ape + HEAD_DIM + d)
+            s2 = tl.load(tail + row2 + HEAD_DIM + d) + tl.load(ape + 2 * HEAD_DIM + d)
+            s3 = tl.load(tail + row3 + HEAD_DIM + d) + tl.load(ape + 3 * HEAD_DIM + d)
+            # Match the pairwise reduction and BF16 rounding of the arch22 path.
+            maximum = tl.maximum(tl.maximum(s0, s2), tl.maximum(s1, s3))
+            e0 = tl.exp(s0 - maximum)
+            e1 = tl.exp(s1 - maximum)
+            e2 = tl.exp(s2 - maximum)
+            e3 = tl.exp(s3 - maximum)
+            den = (e0 + e2) + (e1 + e3)
+            p0 = tl.div_rn(e0, den).to(tl.bfloat16).to(tl.float32)
+            p1 = tl.div_rn(e1, den).to(tl.bfloat16).to(tl.float32)
+            p2 = tl.div_rn(e2, den).to(tl.bfloat16).to(tl.float32)
+            p3 = tl.div_rn(e3, den).to(tl.bfloat16).to(tl.float32)
+            k0 = tl.load(tail + row0 + d) * p0
+            k1 = tl.load(tail + row1 + d) * p1
+            k2 = tl.load(tail + row2 + d) * p2
+            k3 = tl.load(tail + row3 + d) * p3
+            value = ((k0 + k2) + (k1 + k3)).to(tl.bfloat16).to(tl.float32)
+            # Round the scale to FP16 before quantization, as in _symmetric_int8.
+            scale = tl.maximum(tl.div_rn(tl.max(tl.abs(value), 0), 127.0), 0.00006103515625).to(tl.float16)
+            codes = tl.extra.cann.libdevice.nearbyint(tl.div_rn(value, scale.to(tl.float32)))
+            payload = tl.minimum(tl.maximum(codes, -127.0), 127.0).to(tl.int8)
+            offset = slot // BLOCK_SIZE * CACHE_STRIDE + slot % BLOCK_SIZE * HEAD_DIM
+            tl.store(cache + offset + d, payload)
+            tl.store(scales + slot // BLOCK_SIZE * SCALE_STRIDE + slot % BLOCK_SIZE, scale)
+
+
+def write_reused_keypool_caches(key, gate, ape, tail, cache, scales, slots, inputs):
+    """Update the speculative ring and completed INT8 pools from one K/Gate projection."""
+    writes = inputs.write_indices
+    retained = inputs.retained_indices
+    grid = (writes.numel(),)
+    # Separate launches on the same stream make all current rows visible
+    # before any program reads a pool that spans multiple speculative tokens.
+    _scatter_keypool_projection_kernel[grid](
+        writes,
+        retained,
+        key,
+        gate,
+        tail,
+        key.shape[0],
+        tail.shape[0],
+        key.stride(0),
+        gate.stride(0),
+        inputs.page_rows,
+        tail.shape[1],
+        cache.shape[-1],
+    )
+    _pool_four_keys_int8_kernel[grid](
+        writes,
+        retained,
+        slots,
+        tail,
+        ape,
+        cache,
+        scales,
+        key.shape[0],
+        tail.shape[0],
+        cache.shape[0],
+        inputs.page_rows,
+        tail.shape[1],
+        cache.shape[-1],
+        cache.shape[1],
+        cache.stride(0),
+        scales.stride(0),
+    )
+
+
 @triton.jit(do_not_specialize=["num_reqs"], do_not_specialize_on_alignment=["positions"])
 def _pack_indices_kernel(
     indices,
