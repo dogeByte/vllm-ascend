@@ -9,6 +9,8 @@ from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.workspace import current_workspace_manager
 
+from vllm_ascend.ops.triton.triton_utils import extract_slice
+
 CHUNKED_VERIFY_MIN_WINDOW = 3
 CHUNKED_VERIFY_MAX_WINDOW = 6
 CHUNKED_VERIFY_HEAD_DIM = 128
@@ -89,13 +91,13 @@ def _prepare_chunked_verify(
     weighted_key = key * prefix
     weighted_query = query * prefix
 
-    packed = probes + item * D * P + d[None, :] * P + t[:, None]
+    packed = probes + item * D * P + t[:, None] * D + d[None, :]
     high_key = weighted_key.to(tl.bfloat16)
     high_query = weighted_query.to(tl.bfloat16)
     tl.store(packed, high_key)
-    tl.store(packed + T, high_query)
-    tl.store(packed + 2 * T, (weighted_key - high_key.to(tl.float32)).to(tl.bfloat16))
-    tl.store(packed + 3 * T, (weighted_query - high_query.to(tl.float32)).to(tl.bfloat16))
+    tl.store(packed + T * D, high_query)
+    tl.store(packed + 2 * T * D, (weighted_key - high_key.to(tl.float32)).to(tl.bfloat16))
+    tl.store(packed + 3 * T * D, (weighted_query - high_query.to(tl.float32)).to(tl.bfloat16))
 
     # Store [source, target], so the elimination step loads a contiguous column.
     # Multiply the key coefficient by the target's beta once per request/head.
@@ -132,8 +134,8 @@ def _project_chunked_verify(
     value = tl.arange(0, D)
     key = tl.arange(0, D)
     probe = tl.arange(0, P)
-    # Compute probes.T @ state.T so the Cube result already has contiguous value rows.
-    left = tl.load(probes + item * D * P + key[None, :] * P + probe[:, None])
+    # Probes are already contiguous in [P, D] order.
+    left = tl.load(probes + item * D * P + probe[:, None] * D + key[None, :])
     state_base = state + page * stride_state_page + head * stride_state_head
     right = tl.load(state_base + value[None, :] * stride_state_v + key[:, None] * stride_state_k)
     result_tile = tl.dot(left, right, out_dtype=tl.float32)
@@ -193,18 +195,18 @@ def _solve_chunked_verify(
         :, None
     ]
     result = query_base
-    saved = tl.full((T, D), 0.0, tl.float32)
+    # Each source changes only later targets. Once selected, its row is final.
     for s in tl.static_range(0, WINDOW):
-        update = tl.sum(tl.where(step[:, None] == s, residual, 0.0), axis=0)
-        saved = tl.where(step[:, None] == s, update[None, :], saved)
-        a = tl.load(history + s * T + step)
+        update = extract_slice(residual, (s, 0), (1, D), (1, 1))
+        if s + 1 < WINDOW:
+            a = tl.load(history + s * T + step)
+            residual -= a[:, None] * update
         b = tl.load(history + T * T + s * T + step)
-        residual -= a[:, None] * update[None, :]
-        result += b[:, None] * update[None, :]
+        result += b[:, None] * update
     tl.store(output + locations, tl.where(live, result, 0.0), valid)
     valid = valid & live
     corr = correction + batch * stride_cb + head * stride_ch + step[:, None] * stride_ct
-    tl.store(corr + d[None, :] * stride_cv, saved, valid)
+    tl.store(corr + d[None, :] * stride_cv, residual, valid)
     key_rows = tl.load(key + tokens[:, None] * stride_k + feature, valid, 0)
     record = records + batch * stride_rb + head * stride_rh + step[:, None] * stride_rt
     tl.store(record + d[None, :] * stride_rk, key_rows, valid)
@@ -225,7 +227,7 @@ class KDAChunkedVerifyWorkspace:
         return cls(
             max_requests,
             heads,
-            torch.empty((items, CHUNKED_VERIFY_HEAD_DIM, _PROBE_WIDTH), dtype=torch.bfloat16, device=device),
+            torch.empty((items, _PROBE_WIDTH, CHUNKED_VERIFY_HEAD_DIM), dtype=torch.bfloat16, device=device),
             torch.empty((items, _PROBE_WIDTH, CHUNKED_VERIFY_HEAD_DIM), dtype=torch.float32, device=device),
             torch.empty((items, 2, _TOKEN_TILE, _TOKEN_TILE), dtype=torch.float32, device=device),
             torch.empty((items, _TOKEN_TILE), dtype=torch.float32, device=device),
