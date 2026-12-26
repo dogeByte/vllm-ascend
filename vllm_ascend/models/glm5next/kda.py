@@ -885,7 +885,17 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # Prefill copies its output and speculative dispatch scatters both token
         # groups. Recurrent writeback handles decode padding without a pre-clear.
         if use_spec:
+            verify_out = None
             if self.use_recoverssm:
+                if (
+                    q_ns is None
+                    and non_spec_token_indx is None
+                    and spec_token_indx is None
+                    and v_spec.device == core_attn_out.device
+                    and v_spec.dtype == core_attn_out.dtype
+                    and v_spec.shape[0] <= core_attn_out.shape[1]
+                ):
+                    verify_out = core_attn_out[:, : v_spec.shape[0]]
                 records = self.recoverssm_records
                 assert records is not None
                 # One paged checkpoint per request; verification only records
@@ -905,6 +915,7 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     spec_query_start_loc,
                     spec_state_indices_tensor[:, 0],
                     self.num_spec + 1,
+                    out=verify_out,
                     decay_cache=records.decay_cache,
                     normalized_key_cache=records.normalized_key_cache,
                     chunked_workspace=records.chunked_workspace,
@@ -925,7 +936,9 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
                     num_accepted_tokens,
                     use_upstream_recurrent=spec_meta.use_upstream_recurrent,
                 )
-            if spec_token_indx is None:
+            if verify_out is not None and spec_output is verify_out:
+                pass
+            elif spec_token_indx is None:
                 core_attn_out[:, : spec_output.shape[1]].copy_(spec_output)
             else:
                 core_attn_out[0].index_copy_(0, spec_token_indx, spec_output[0])
