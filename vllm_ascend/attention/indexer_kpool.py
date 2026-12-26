@@ -35,6 +35,7 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
     as_byte_view,
@@ -55,7 +56,11 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     get_kv_cache_compression_ratio,
 )
-from vllm_ascend.device.hardware_profile import AttentionBackendFamily, get_current_hardware_profile
+from vllm_ascend.device.hardware_profile import (
+    AttentionBackendFamily,
+    DeviceAdaptorFamily,
+    get_current_hardware_profile,
+)
 from vllm_ascend.distributed.utils import all_gather_async
 from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 
@@ -63,6 +68,9 @@ from vllm_ascend.utils import is_pd_decode_recompute_scheduler_enabled
 # batch: short batches spend more on the extra TP gather than the removed
 # duplicate scoring saves (mirrors the upstream vLLM total-rows gate).
 MIN_GLM53_INDEXER_TP_SHARD_ROWS_PER_RANK = 1024
+
+# Limit projection reuse to the decode batch sizes evaluated with MTP5.
+_MAX_KPOOL_REUSE_TOKENS = 240
 
 # Sharding also needs enough cumulative scoring work to amortize the padded
 # TP gather and its synchronization. A boundary-sized batch of shallow rows
@@ -1061,7 +1069,8 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             raise ValueError(
                 f"GLM-Next KPool indexing supports NoPE queries only, got qk_rope_head_dim={qk_rope_head_dim}."
             )
-        if get_current_hardware_profile().attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
+        profile = get_current_hardware_profile()
+        if profile.attention_backend_family is AttentionBackendFamily.COMPATIBILITY:
             raise NotImplementedError("KPool sparse attention requires Ascend A2, A3 or A5.")
         self.n_head: int = vllm_indexer.n_head
         self.head_dim: int = vllm_indexer.head_dim
@@ -1082,6 +1091,18 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         self.k_cache: Any = vllm_indexer.k_cache
         self.kpool_int8 = getattr(self.k_cache, "dtype", torch.bfloat16) == torch.int8
         self.tail_cache: Any = vllm_indexer.tail_cache
+        transfer = getattr(vllm_indexer.vllm_config, "kv_transfer_config", None)
+        self._reuse_kpool_projection = (
+            self.kpool_int8
+            and self.index_kpool == 4
+            and self.head_dim == 128
+            and getattr(self.tail_cache, "ring_capacity", 0) == 9
+            and profile.device_adaptor_family is DeviceAdaptorFamily.STANDARD
+            and transfer is not None
+            and transfer.is_kv_consumer
+            and not transfer.is_kv_producer
+            and get_ascend_config().ascend_fusion_config.enable_kpool_projection_reuse
+        )
         self.topk_indices_buffer: torch.Tensor | None = vllm_indexer.topk_indices_buffer
         # Reserve the shared exchange workspace at model-build time: backend
         # init runs before the memory profile on every runner, so the KV-cache
@@ -1302,6 +1323,7 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             self._pack_keypool_indices = fused.pack_keypool_indices
             self._prepare_keypool_state = adapters.prepare_keypool_state
             self._write_keypool_caches = fused.write_keypool_caches
+            self._write_reused_keypool_caches = fused.write_reused_keypool_caches
             self._key_pool = torch.ops.cann_ops_transformer.key_pool
             self._pool_key_indexer = adapters.pool_key_indexer_nonempty
             self._cann_pool_key_indexer = torch.ops.cann_ops_transformer.pool_key_indexer
@@ -1361,6 +1383,61 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if scale_cache is not None:
             scale_cache, _ = all_gather_async(scale_cache.index_select(0, blocks), group, async_op=False)
         return gathered.view(cache.dtype), scale_cache
+
+    def _can_reuse_projection(
+        self,
+        hidden: torch.Tensor,
+        cache: torch.Tensor,
+        scales: torch.Tensor | None,
+        tail: torch.Tensor,
+        metadata: AscendIndexerKPoolMetadata,
+        tail_metadata: AscendIndexerKPoolTailMetadata,
+    ) -> bool:
+        """Check capture-stable shapes before writing any state on the decode path."""
+        if (
+            metadata.write_metadata is not None
+            or metadata.pcp_hidden_restore_indices is not None
+            or metadata.dcp_selection is not None
+            or metadata.kv_gather_block_ids is not None
+            or metadata.indexer_row_shard is not None
+            or self._kg_weight is None
+            or self._kg_weight.dtype != torch.bfloat16
+            or hidden.dtype != torch.bfloat16
+            or hidden.ndim != 2
+            or not 1 <= hidden.shape[0] <= _MAX_KPOOL_REUSE_TOKENS
+        ):
+            return False
+
+        inputs = tail_metadata.cann_inputs
+        retained = inputs.retained_indices
+        writes = inputs.write_indices
+        slots = metadata.slot_mapping
+        # The builder retains min(max_query_len, capacity) rows per request.
+        # Three history rows plus all new tokens must fit before pooling starts.
+        return (
+            retained is not None
+            and retained.ndim == 2
+            and 1 <= retained.shape[1] <= tail.shape[1] - (self.index_kpool - 1)
+            and retained.numel() > 0
+            and retained.shape == writes.shape
+            and retained.is_contiguous()
+            and writes.is_contiguous()
+            and slots.ndim == 1
+            and slots.numel() >= hidden.shape[0]
+            and slots.is_contiguous()
+            and tail.shape[1:] == (9, 256)
+            and inputs.page_rows >= tail.shape[1]
+            and tail.stride() == (inputs.page_rows * 256, 256, 1)
+            and self.index_kpool_compress_ape.is_contiguous()
+            and cache.ndim == 4
+            and cache.shape[2:] == (1, 128)
+            and cache.shape[1] > 0
+            and cache.stride(1) == 128
+            and cache.stride(3) == 1
+            and scales is not None
+            and scales.shape == (*cache.shape[:-1], 1)
+            and scales.stride(1) == 1
+        )
 
     def _forward_cann(
         self,
@@ -1434,50 +1511,67 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
         if compute_topk and (q_values is None or weights is None):
             raise ValueError("GLM KPool top-k requires query and head weights.")
 
-        # Keep history separate: CANN can save the tail before other cores
-        # finish reading history. Whole-pool shifts preserve the pooling result.
-        # Read parameters at execution time so refits/offloading cannot leave
-        # persistent views pointing at replaced parameter storage.
-        key_weight = self.wk_weights_proj.weight[: self.head_dim]
-        gate_weight = self.index_kpool_compress_gate
         norm_weight, norm_bias = self.k_norm.weight, self.k_norm.bias
         norm_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", 1e-6))
-        state = self._prepare_keypool_state(tail_cache, cache_metadata.start_pos, tail_metadata, self.index_kpool)
-        pooled_key = self._key_pool(
-            hidden_states,
-            key_weight,
-            gate_weight,
-            self.index_kpool_compress_ape,
-            state,
-            cache_metadata.keypool_state_table,
-            cache_metadata.keypool_start_offsets,
-            norm_weight=norm_weight,
-            norm_bias=norm_bias,
-            cu_seqlens=cache_metadata.query_start_loc,
-            cmp_ratio=self.index_kpool,
-            norm_eps=norm_eps,
-        )
-        if int8:
-            pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
+        if (
+            int8
+            and self._reuse_kpool_projection
+            and self._can_reuse_projection(
+                hidden_states, indexer_cache, indexer_scale_cache, tail_cache, indexer_metadata, tail_metadata
+            )
+        ):
+            key, gate = self._project_tail_key_gate(hidden_states, norm_weight, norm_bias, norm_eps)
+            self._write_reused_keypool_caches(
+                key,
+                gate,
+                self.index_kpool_compress_ape,
+                tail_cache,
+                indexer_cache,
+                indexer_scale_cache,
+                indexer_metadata.slot_mapping,
+                tail_metadata.cann_inputs,
+            )
         else:
-            pooled_scales = None
-        tail_key = tail_gate = None
-        if tail_metadata.cann_inputs.retained_indices is not None:
-            # Re-project the live MTP rollback window missing from CANN state.
-            tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
-            tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
-        self._write_keypool_caches(
-            tail_cache,
-            indexer_cache,
-            tail_key,
-            tail_gate,
-            pooled_key,
-            cache_metadata,
-            tail_metadata,
-            state,
-            scale_cache=indexer_scale_cache,
-            pooled_scales=pooled_scales,
-        )
+            # Keep history separate: CANN can save the tail before other cores
+            # finish reading history. Read weights at execution time for refits.
+            key_weight = self.wk_weights_proj.weight[: self.head_dim]
+            gate_weight = self.index_kpool_compress_gate
+            state = self._prepare_keypool_state(tail_cache, cache_metadata.start_pos, tail_metadata, self.index_kpool)
+            pooled_key = self._key_pool(
+                hidden_states,
+                key_weight,
+                gate_weight,
+                self.index_kpool_compress_ape,
+                state,
+                cache_metadata.keypool_state_table,
+                cache_metadata.keypool_start_offsets,
+                norm_weight=norm_weight,
+                norm_bias=norm_bias,
+                cu_seqlens=cache_metadata.query_start_loc,
+                cmp_ratio=self.index_kpool,
+                norm_eps=norm_eps,
+            )
+            if int8:
+                pooled_key, pooled_scales = self._symmetric_int8(pooled_key)
+            else:
+                pooled_scales = None
+            tail_key = tail_gate = None
+            if tail_metadata.cann_inputs.retained_indices is not None:
+                # Re-project the live MTP rollback window missing from CANN state.
+                tail_hidden = self._gather_retained_hidden(hidden_states, tail_metadata.cann_inputs.retained_indices)
+                tail_key, tail_gate = self._project_tail_key_gate(tail_hidden, norm_weight, norm_bias, norm_eps)
+            self._write_keypool_caches(
+                tail_cache,
+                indexer_cache,
+                tail_key,
+                tail_gate,
+                pooled_key,
+                cache_metadata,
+                tail_metadata,
+                state,
+                scale_cache=indexer_scale_cache,
+                pooled_scales=pooled_scales,
+            )
         # Sharing top-k still advances the compressed cache and raw tail.
         if not compute_topk:
             return None
