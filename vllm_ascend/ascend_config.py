@@ -220,7 +220,7 @@ class AscendCompilationConfig:
 
 @config
 class AscendFusionConfig:
-    """Configuration for optional Ascend operator fusions.
+    """Configuration for controlling whether to use a fused operator gmmswigluquant.
 
     Migrated to ``@config`` (pydantic dataclass): bool field gets lax coercion
     (``"false"``→False) and unknown keys are forbidden (``extra="forbid"``),
@@ -228,7 +228,6 @@ class AscendFusionConfig:
     """
 
     fusion_ops_gmmswigluquant: bool = True
-    enable_kpool_projection_reuse: bool = False
 
 
 @config(config=ConfigDict(frozen=True))

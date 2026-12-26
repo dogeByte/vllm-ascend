@@ -35,7 +35,6 @@ from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import KVCacheSpec, MLAAttentionSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     _index_select_kv_blocks,
     as_byte_view,
@@ -1101,7 +1100,6 @@ class Glm5NextKPoolIndexerBackend(nn.Module):
             and transfer is not None
             and transfer.is_kv_consumer
             and not transfer.is_kv_producer
-            and get_ascend_config().ascend_fusion_config.enable_kpool_projection_reuse
         )
         self.topk_indices_buffer: torch.Tensor | None = vllm_indexer.topk_indices_buffer
         # Reserve the shared exchange workspace at model-build time: backend
