@@ -181,3 +181,70 @@ def test_chunk_uses_host_descriptors_and_preserves_vk_cache(monkeypatch, state_d
         torch.testing.assert_close(state[1], saved[1])
     else:
         assert (state[1] == 17).all()
+
+
+@pytest.mark.parametrize("heads,packed", [(4, False), (8, True)])
+def test_flash_kda_raw_inputs_and_vk_writeback(monkeypatch, heads, packed):
+    q, k, v = (torch.full((1, 3, heads, 129), i, dtype=torch.bfloat16)[..., :128] for i in (1, 2, 3))
+    gate = q * 4
+    beta = torch.full((1, 3, heads), -2, dtype=torch.bfloat16)
+    a_log = torch.arange(heads, dtype=torch.float32).reshape(1, 1, heads, 1)
+    dt_bias = torch.arange(heads * 128, dtype=torch.float32)
+    indices = torch.tensor([3, 2, 1] if packed else [3], dtype=torch.int32)
+    has_initial = torch.tensor([True, True, False] if packed else [True])
+    metadata = SimpleNamespace(
+        keep_meta=torch.tensor([True, False, True]) if packed else None,
+        cu_seqlens_host=(0, 1, 1, 3) if packed else (0, 3),
+        cu_seqlens_kern=(0, 1, 3) if packed else None,
+        flash_kda_cu_seqlens=None,
+    )
+    saved = torch.arange(4 * heads * 128 * 128, dtype=torch.float32).reshape(4, heads, 128, 128).bfloat16()
+    final = torch.full((2 if packed else 1, heads, 128, 128), 17.0)
+    final[-1, :, 0, 1] = 23
+    flash_kda = MagicMock(return_value=(v, final))
+    upload = MagicMock(side_effect=torch.tensor)
+    monkeypatch.setattr(kda, "_load_flash_kda", lambda: flash_kda)
+    monkeypatch.setattr(kda, "async_tensor_h2d", upload)
+    monkeypatch.setattr(kda.torch_npu.npu, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(kda.torch_npu, "npu_format_cast", lambda x, fmt: x)
+
+    # Two layers share the same packed metadata but own independent caches.
+    for _ in range(2):
+        state = saved.clone()
+        out = kda.chunk_kda(q, k, v, gate, beta, state, indices, has_initial, metadata, a_log, dt_bias, -4.0)
+        assert out is v
+        args, kwargs = flash_kda.call_args
+        expected_args = (q, k, v, gate.float(), beta.float(), a_log.flatten(), dt_bias)
+        for actual, expected in zip(args, expected_args, strict=True):
+            assert actual.is_contiguous()
+            torch.testing.assert_close(actual, expected)
+        assert kwargs["backend"] == "ascendc" and kwargs["lower_bound"] == -4.0
+        assert kwargs["state_v_first"] and kwargs["output_final_state"]
+        torch.testing.assert_close(kwargs["initial_state"][0], saved[3].float())
+        assert kwargs["cu_seqlens"] is metadata.flash_kda_cu_seqlens
+        expected_state = saved.clone()
+        expected_state[3] = final[0]
+        if packed:
+            assert torch.count_nonzero(kwargs["initial_state"][1]) == 0
+            torch.testing.assert_close(kwargs["cu_seqlens"], torch.tensor([0, 1, 3], dtype=torch.int64))
+            expected_state[1] = final[1]
+        else:
+            assert kwargs["cu_seqlens"] is None
+        torch.testing.assert_close(state, expected_state)
+    assert upload.call_count == int(packed)
+
+
+@pytest.mark.parametrize("tokens,heads,capturing", [(131073, 4, False), (3, 2, False), (3, 8, True)])
+def test_flash_kda_skips_unsupported_batches(monkeypatch, tokens, heads, capturing):
+    q = torch.empty(1, tokens, heads, 128, dtype=torch.bfloat16, device="meta")
+    monkeypatch.setattr(kda.torch_npu.npu, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(kda, "_load_flash_kda", lambda: pytest.fail("unexpected FlashInfer import"))
+    assert kda._select_flash_kda(q, (0, tokens)) is None
+
+
+def test_flash_kda_missing_glm_namespace(monkeypatch):
+    profile = MagicMock()
+    profile.supports.return_value = True
+    monkeypatch.setattr(kda, "get_current_hardware_profile", lambda: profile)
+    monkeypatch.setitem(sys.modules, "flashinfer.glm", None)
+    assert kda._load_flash_kda.__wrapped__() is None
